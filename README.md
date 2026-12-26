@@ -5,9 +5,108 @@ from the terminal — including over SSH, on headless Linux and from scripts.
 This repository is the CLI's own Go module and release pipeline; it consumes
 the versioned public CLI API at `/api/v1/cli/...` (ADR-0039).
 
+## Quick start
+
+Install `jitguard` on macOS or Linux with the checksum-verified installer from
+GitHub Releases:
+
+```sh
+curl -fsSL https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+On Windows, download the `windows_amd64` or `windows_arm64` zip from GitHub
+Releases or use the PowerShell installer described in [Install](#install). Then
+sign in:
+
+```sh
+jitguard login
+```
+
+`jitguard login` prints a short code and phrase. Confirm it in Slack with
+`/jit enroll <code>` after checking the phrase; the CLI stores a revocable CLI
+session.
+
 ## Install
 
-Build from source with Go 1.25.8 or newer:
+Released versions publish static binaries for macOS, Linux and Windows on
+`amd64` and `arm64`. Each GitHub Release contains:
+
+- `jitguard_<version>_<os>_<arch>.zip` — the binary (`jitguard` or `jitguard.exe`)
+- `jitguard_<version>_SHA256SUMS` — SHA-256 checksums for every archive
+- `install.sh` and `install.ps1` — the installers described below
+
+Installation is via the checksum-verified bash installer from GitHub Releases.
+Apple notarisation and Windows Authenticode code signing are not part of this
+release; the installers verify the release SHA-256 checksum and do not claim
+OS-level code signing. Release signatures/GPG signing keys, build provenance
+attestations and a Homebrew tap are deferred; no signing key is needed for a
+release.
+
+### Bash installer (macOS and Linux)
+
+Requires `curl`, `unzip` and `sha256sum` or `shasum`. The installer detects the
+OS and architecture, downloads the matching archive and `SHA256SUMS` from GitHub
+Releases over HTTPS, verifies the archive's SHA-256 checksum, and only then
+installs `jitguard`. It installs to `$HOME/.local/bin` for normal users or
+`/usr/local/bin` when run as root (override with `--dir` or
+`JITGUARD_INSTALL_DIR`) and adds that directory to the profile for your shell if
+it is not already on `PATH` (for example `~/.zprofile` for zsh,
+`~/.profile`/`~/.bashrc` for bash, or `~/.config/fish/config.fish` for fish) and
+reports the exact profile it updated. Use `--version` or `JITGUARD_VERSION` to
+pin a release.
+
+Download the installer, inspect it, then run it:
+
+```sh
+curl -fsSL https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+You can also download `install.sh` from the GitHub Release page alongside the
+archives. The installer fails closed on any missing asset, missing or duplicate
+checksum entry, or checksum mismatch.
+
+Environment options: `JITGUARD_VERSION`, `JITGUARD_INSTALL_DIR`,
+`JITGUARD_INSTALL_NO_PATH_UPDATE=1` (do not edit shell profiles), and
+`JITGUARD_INSTALL_BASE_URL` (mirror/test override).
+
+### PowerShell installer (Windows)
+
+Requires PowerShell 5.1 or newer. The installer detects the OS and architecture,
+downloads the matching archive and `SHA256SUMS`, verifies the archive's SHA-256
+checksum, and only then installs `jitguard.exe` to `%LOCALAPPDATA%\JITGuard\bin`
+and adds that directory to the user `PATH` while preserving the registry value
+kind of existing entries. On macOS and Linux it updates the user's shell profile
+(`~/.zprofile` for zsh and `~/.profile`/`~/.bashrc` for bash). Use `-InstallDir`
+or `JITGUARD_INSTALL_DIR` to override the location.
+
+Download, inspect, then run:
+
+```powershell
+Invoke-WebRequest -Uri https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.ps1 -OutFile install.ps1
+Get-Content .\install.ps1
+pwsh -File .\install.ps1 -Version v0.1.0
+```
+
+Parameters: `-Version`, `-InstallDir`, `-BaseUrl` (mirror/test override) and
+`-NoPathUpdate`.
+
+### Manual download and verification (Windows zip)
+
+Download `jitguard_<version>_windows_<arch>.zip` and
+`jitguard_<version>_SHA256SUMS` from the GitHub Release page, verify the
+archive's SHA-256 checksum against the `SHA256SUMS` line for that archive, unzip
+`jitguard.exe`, and place it in a directory on your `PATH`.
+
+For macOS and Linux the same manual check works:
+
+```sh
+grep "  jitguard_0.1.0_linux_amd64.zip$" jitguard_0.1.0_SHA256SUMS | sha256sum -c -
+unzip jitguard_0.1.0_linux_amd64.zip jitguard
+```
+
+### Build from source
+
+Build from source with Go 1.26 or newer (see `go.mod`):
 
 ```sh
 go build ./...
@@ -15,12 +114,8 @@ go build ./...
 go install github.com/JITGuard/jitguard-cli@latest
 ```
 
-Released versions publish static binaries for macOS, Linux and Windows on
-`amd64` and `arm64` as GitHub Release archives (`jitguard_<version>_<os>_<arch>.zip`),
-with `SHA256SUMS` and a detached signature. Install scripts and a Homebrew tap
-follow in the release/distribution work; until then download the archive for
-your OS/architecture from GitHub Releases, verify the checksum, and place
-`jitguard` (or `jitguard.exe`) on your `PATH`.
+Source builds report the fallback version (`0.1.0` for the first release) and
+should be upgraded with `go install ...@latest` or a released package.
 
 ## Sign in
 
@@ -318,6 +413,11 @@ when a newer CLI exists, without touching stdout. If the server refuses the
 CLI with HTTP 426, the CLI prints the minimum supported version and upgrade
 instruction and exits with code `4`.
 
+The server-side minimum and latest supported CLI versions for the first
+release are both `0.1.0` (the auth domain's `cli_latest_version` and
+`cli_minimum_version` Terraform defaults). Upgrading or raising that floor is
+described in [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Scripting
 
 `--json` writes machine-readable JSON to stdout, keeping warnings and errors on
@@ -349,13 +449,27 @@ Flags may appear before or after positional arguments (for example
 Releases run from `.github/workflows/release.yml` on `main` (stable) and `next`
 (prerelease), gated behind the `RELEASES_ENABLED` repository variable.
 semantic-release decides the version from Conventional Commits and creates the
-GitHub Release as a draft; GoReleaser builds, checksums and signs the archives
-with the prod-only SSM signing parameter
-`/jitguard/prod/jitguard-cli/gpg-signing-key` via the shared GitHub Actions to
-github-actions to DeploymentRole chain. A manual `goreleaser release` must set
-`GORELEASER_CURRENT_TAG` to the semantic-release tag because GoReleaser's own
-tag detection can pick a prerelease when stable and prerelease tags share a
-commit. CI validates `.releaserc.json`, runs `goreleaser check`, and scans the
+GitHub Release; `scripts/publish-release.sh` runs GoReleaser to build static
+binaries for macOS, Linux and Windows on `amd64` and `arm64` plus `SHA256SUMS`.
+The first release is pinned to `0.1.0` to match the server's default minimum
+and latest CLI versions.
+
+The workflow uploads the archives, `SHA256SUMS` and both installer scripts
+(`install.sh`, `install.ps1`). After publishing, the `verify-release` job
+downloads the release assets, verifies the archive checksums with
+`scripts/verify-release-assets.sh`, and runs the released `install.sh` in a
+fresh pinned Ubuntu container to execute `jitguard version --json`. A manual
+`goreleaser release` must set `GORELEASER_CURRENT_TAG` to the semantic-release
+tag because GoReleaser's own tag detection can pick a prerelease when stable
+and prerelease tags share a commit.
+
+See [docs/RELEASING.md](docs/RELEASING.md) for the server version-pinning
+procedure and verification commands. Release signatures/GPG signing keys,
+build provenance attestations, a Homebrew tap and OS code-signing/notarisation
+are intentionally deferred; no signing key is required. CI validates
+`.releaserc.json`, tests the release plugin and installer scripts, runs
+`goreleaser check`, exercises the bash installer against a fixture release in a
+fresh pinned container and the PowerShell installer on Windows, and scans the
 checked-out tree with gitleaks.
 
 ## Development
@@ -367,4 +481,5 @@ gofmt -l .
 ```
 
 CI runs formatting, vet, build, tests and cross-platform snapshot builds for
-`darwin`, `linux` and `windows` on `amd64` and `arm64`, plus secret scanning.
+`darwin`, `linux` and `windows` on `amd64` and `arm64`, installer tests,
+release config checks, plus secret scanning.

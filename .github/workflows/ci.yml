@@ -102,8 +102,44 @@ jobs:
       - name: Install release tooling
         run: npm ci --ignore-scripts
 
+      - name: Test release tooling scripts
+        run: |
+          npm test
+          bash -n scripts/install.sh scripts/publish-release.sh scripts/release-common.sh scripts/verify-release-assets.sh
+
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: "~> v2"
           args: check
+
+  installer-windows:
+    name: Installer (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test PowerShell installer
+        shell: pwsh
+        run: go test . -run TestInstallerPowerShell -count=1 -v
+
+  installer-container:
+    name: Installer (fresh Linux container)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test bash installer in a fresh container
+        env:
+          JITGUARD_TEST_INSTALLER_CONTAINER: "1"
+        run: go test . -run TestInstallerBashInFreshContainer -count=1 -v

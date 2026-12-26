@@ -1,4 +1,4 @@
-# GoReleaser builds and signs the CLI archives; semantic-release owns releases and notes.
+# GoReleaser builds the CLI archives; semantic-release owns releases and notes.
 version: 2
 
 project_name: jitguard
@@ -36,22 +36,6 @@ archives:
 checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
-
-signs:
-  - artifacts: checksum
-    args:
-      - "--batch"
-      - "--pinentry-mode"
-      - "loopback"
-      # The passphrase is read from a file in the runner, never an argument or environment variable.
-      - "--passphrase-file"
-      - "{{ .Env.GPG_PASSPHRASE_FILE }}"
-      - "--local-user"
-      - "{{ .Env.GPG_FINGERPRINT }}"
-      - "--output"
-      - "${signature}"
-      - "--detach-sign"
-      - "${artifact}"
 
 release:
   # semantic-release creates and publishes the GitHub Release; keep draft so manual runs cannot publish.

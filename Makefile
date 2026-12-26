@@ -18,7 +18,7 @@ release:
 
 # Build release-shaped artifacts locally without publishing.
 snapshot:
-	goreleaser release --snapshot --clean
+	goreleaser release --snapshot --clean --skip=publish --skip=announce
 
 # Validate the release tooling configuration.
 check:
