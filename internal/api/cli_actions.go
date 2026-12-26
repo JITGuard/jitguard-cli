@@ -114,10 +114,19 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 			if item.Promotion.PromotionID == "" || item.Promotion.Status != RequestStatusActive {
 				continue
 			}
+			expiresAt := ""
+			if item.Promotion.ExpiresAt != nil && !item.Promotion.ExpiresAt.IsZero() {
+				expiresAt = item.Promotion.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000Z")
+			}
 			promotions = append(promotions, ActivePromotion{
-				PromotionID:          item.Promotion.PromotionID,
-				AccountPermissionSet: item.AccountPermissionSet,
-				ExpiresAt:            item.Promotion.ExpiresAt,
+				PromotionID: item.Promotion.PromotionID,
+				AccountPermissionSet: AccountPermissionSet{
+					AccountID:         item.AccountID,
+					AccountName:       item.AccountName,
+					PermissionSetArn:  item.PermissionSetARN,
+					PermissionSetName: item.PermissionSetName,
+				},
+				ExpiresAt: expiresAt,
 			})
 		}
 		if response.NextCursor == nil || strings.TrimSpace(*response.NextCursor) == "" {

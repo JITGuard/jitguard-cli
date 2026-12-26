@@ -49,6 +49,44 @@ func TestParseRejectsInvalidDurations(t *testing.T) {
 	}
 }
 
+func TestSuggestionsFitWithinMaximumAndCap(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxSeconds int
+		wantLast   string
+		wantCount  int
+	}{
+		{name: "one hour", maxSeconds: 3600, wantLast: "1h", wantCount: 6},
+		{name: "two hours", maxSeconds: 7200, wantLast: "2h", wantCount: 8},
+		{name: "48 hours", maxSeconds: duration.MaxPromotionSeconds, wantLast: "48h", wantCount: 13},
+		{name: "unbounded caps at 48 hours", maxSeconds: 0, wantLast: "48h", wantCount: 13},
+		{name: "above cap stays capped", maxSeconds: duration.MaxPromotionSeconds * 2, wantLast: "48h", wantCount: 13},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := duration.Suggestions(tt.maxSeconds)
+			if len(got) != tt.wantCount {
+				t.Fatalf("Suggestions(%d) = %q, want %d entries", tt.maxSeconds, got, tt.wantCount)
+			}
+			if got[len(got)-1] != tt.wantLast {
+				t.Fatalf("Suggestions(%d) last = %q, want %q", tt.maxSeconds, got[len(got)-1], tt.wantLast)
+			}
+			for _, label := range got {
+				seconds, err := duration.Parse(label)
+				if err != nil {
+					t.Fatalf("suggestion %q does not parse: %v", label, err)
+				}
+				if seconds > duration.MaxPromotionSeconds {
+					t.Fatalf("suggestion %q is %d seconds, above cap", label, seconds)
+				}
+				if tt.maxSeconds > 0 && seconds > tt.maxSeconds {
+					t.Fatalf("suggestion %q is %d seconds, above max %d", label, seconds, tt.maxSeconds)
+				}
+			}
+		})
+	}
+}
+
 func TestFormatRendersHumansLabels(t *testing.T) {
 	tests := []struct {
 		seconds int

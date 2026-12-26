@@ -27,14 +27,60 @@ func NewFileStore(path string) (Store, error) {
 	if path == "" {
 		return nil, errors.New("credentials file path is empty")
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create credentials directory: %w", err)
-	}
-	if err := secureDir(dir); err != nil {
-		return nil, fmt.Errorf("secure credentials directory: %w", err)
+	if err := EnsurePrivateDir(filepath.Dir(path)); err != nil {
+		return nil, fmt.Errorf("prepare credentials directory: %w", err)
 	}
 	return &fileStore{path: path}, nil
+}
+
+// EnsurePrivateDir creates dir with user-only permissions and tightens an existing directory.
+func EnsurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return secureDir(dir)
+}
+
+// WritePrivateFile atomically replaces path with data using a user-only temporary file.
+func WritePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil && !isWindows() {
+		cleanup()
+		return fmt.Errorf("set temporary file permissions: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("write temporary file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temporary file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temporary file: %w", err)
+	}
+	if err := secureFile(tmpName); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("secure temporary file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace file: %w", err)
+	}
+	if err := secureFile(path); err != nil {
+		return fmt.Errorf("secure file: %w", err)
+	}
+	return nil
 }
 
 func (s *fileStore) read() (map[string]Credentials, error) {
@@ -60,42 +106,8 @@ func (s *fileStore) write(stored map[string]Credentials) error {
 	if err != nil {
 		return fmt.Errorf("encode credentials: %w", err)
 	}
-	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, ".credentials-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temporary credentials file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(0o600); err != nil && !isWindows() {
-		cleanup()
-		return fmt.Errorf("set temporary credentials permissions: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("write temporary credentials file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("sync temporary credentials file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temporary credentials file: %w", err)
-	}
-	if err := secureFile(tmpName); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("secure temporary credentials file: %w", err)
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace credentials file: %w", err)
-	}
-	if err := secureFile(s.path); err != nil {
-		return fmt.Errorf("secure credentials file: %w", err)
+	if err := WritePrivateFile(s.path, data); err != nil {
+		return fmt.Errorf("write credentials file: %w", err)
 	}
 	return nil
 }

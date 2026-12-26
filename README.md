@@ -180,6 +180,42 @@ jitguard login --endpoint https://dev.app.jitguard.com
 JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 ```
 
+## See your access
+
+```sh
+jitguard status
+jitguard show AR#01J8ZINTERACTION00000001
+jitguard watch AR#01J8ZINTERACTION00000001
+jitguard history [--all]
+```
+
+- `status` lists your Access requests waiting on approval (id, account,
+  permission set, waiting since, approval expiry and "waiting on approval")
+  followed by your active Promotions (account, permission set, remaining time
+  and expiry). The pending approval expiry comes from `approvalExpiresAt` (the
+  linked pending Approval record's own expiry); when the server omits it the
+  CLI shows `unknown`.
+- `show <id>` prints one Access request across its lifecycle with the same
+  `accessRequestId`: checking, pending approval, approved, granted, or ended,
+  including the approval expiry while pending approval (or `unknown` when not
+  yet reported), Promotion status, expiry and reason code when terminal.
+- `watch <id>` long-polls `GET /api/v1/cli/requests/{accessRequestId}` with
+  `waitSeconds=20` until a terminal display state, printing a view only when
+  the state or detail changes (and re-issuing the wait when it elapses on an
+  unchanged or intermediate view). Ctrl-C stops watching immediately without
+  cancelling or mutating the request and exits with the conventional interrupt
+  code `130`.
+- `history` lists terminal outcomes newest first — denied, rejected, expired
+  and failed Access requests plus ended (completed or cancelled) Promotions —
+  with reason codes. It follows server pagination (`nextCursor`) to show the
+  recent terminal outcomes; `history --all` fetches every page.
+
+All four commands support `--json` on stdout while warnings and errors stay on
+stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
+`show` returns the request detail, `watch` writes one JSON request view per
+changed view, and `history` returns `{"items":[],"nextCursor":null}`. Unknown
+or foreign ids print a generic `access request <id> was not found` error and
+exit code `1`.
 ## Request access
 
 Run `jitguard` in a terminal to open the request wizard
@@ -219,6 +255,106 @@ accepted by the server whose record is not readable yet (pre-intake `404`) or
 cannot be observed after acceptance also falls back to that pending outcome, so
 the caller always receives the id and never retries a duplicate submission.
 `--json` writes the same fields as one clean JSON document on stdout.
+
+## Shell completion
+
+Generate and install dynamic completion for bash, zsh, fish or PowerShell.
+
+### bash
+
+The generated script is self-contained and works with any bash, including the
+macOS default bash 3.2, without bash-completion. Add this line to `~/.bashrc`
+(and `~/.bash_profile` for login shells on macOS):
+
+```sh
+eval "$(jitguard completion bash)"
+```
+
+If bash-completion is installed, you can instead save it under its completions
+directory:
+
+```sh
+mkdir -p ~/.local/share/bash-completion/completions
+jitguard completion bash > ~/.local/share/bash-completion/completions/jitguard
+```
+
+### zsh
+
+Create a completion directory on `$fpath` (or choose one you can write to) and
+write the function there before `compinit` runs:
+
+```sh
+mkdir -p ~/.zsh/completions
+jitguard completion zsh > ~/.zsh/completions/_jitguard
+```
+
+Then in `~/.zshrc`:
+
+```sh
+fpath=(~/.zsh/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Alternatively, after `compinit` in `~/.zshrc`:
+
+```sh
+eval "$(jitguard completion zsh)"
+```
+
+### fish
+
+```fish
+mkdir -p ~/.config/fish/completions
+jitguard completion fish > ~/.config/fish/completions/jitguard.fish
+```
+
+If `XDG_CONFIG_HOME` is set, the completions directory is
+`$XDG_CONFIG_HOME/fish/completions`; you can also load it directly from
+`~/.config/fish/config.fish` with `jitguard completion fish | source`.
+
+### PowerShell
+
+PowerShell completion requires PowerShell 6 or later (`pwsh`). Windows
+PowerShell 5.1 (`powershell.exe`) has no native argument completer support;
+loading the script there prints a warning explaining the requirement and does
+not register completion. Create the profile directory and file if needed, then
+append the loader line to `$PROFILE`:
+
+```powershell
+$profileDir = Split-Path -Parent $PROFILE
+if (-not (Test-Path -Path $profileDir)) {
+    New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+}
+if (-not (Test-Path -Path $PROFILE)) {
+    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+}
+Add-Content -Path $PROFILE -Value 'jitguard completion powershell | Out-String | Invoke-Expression'
+. $PROFILE
+```
+
+The scripts complete subcommands (including `completion <shell>` and
+`help <command>`), flags, and the positional request form — both
+`jitguard request <account> <permission-set> <hours>` and the shorthand
+`jitguard <account> <permission-set> <hours>`:
+
+1. The first positional completes eligible account IDs and names from
+   `GET /api/v1/cli/request-options`.
+2. The second completes permission-set ARNs and names for the selected account,
+   resolved the same way as `jitguard request` (exact ID/name or unique prefix).
+3. The third completes a fixed list of common durations (`5m`, `30m`, `2h`, ...
+   up to `48h`) that fit within the selected pair's `maxDurationSeconds`; every
+   suggestion is a valid `request` duration input.
+
+Candidate logic lives in Go behind the hidden `jitguard __complete` command so
+the logic stays in sync across all four shells. Request options are cached
+locally for 60 seconds per API endpoint and caller (CLI session) in user-only
+files under the user cache directory (`jitguard-cli/completion-options/`).
+Completion uses the endpoint from a typed `--endpoint` flag, then
+`JITGUARD_ENDPOINT`, then the production origin. If you are not logged in,
+offline, or the API returns any error, completion fails silently with no
+candidates and no error text in the shell buffer; the generated scripts also
+discard stderr. A fresh cache keeps working offline, while an expired cache is
+not reused after a failed refresh.
 
 ## Extend, end and approve
 
@@ -313,8 +449,8 @@ described in [docs/RELEASING.md](docs/RELEASING.md).
 `--json` writes machine-readable JSON to stdout, keeping warnings and errors on
 stderr so stdout stays clean. `login` and `logout` emit newline-delimited
 events (`logged_in`, `logged_out`), `devices` writes `{"sessions": [...]}` and
-`devices revoke` emits a `session_revoked` event; request commands write one
-outcome object.
+`devices revoke` emits a `session_revoked` event; `watch` writes one JSON
+request view per changed view; request commands write one outcome object.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -326,10 +462,13 @@ outcome object.
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
 Commands currently available: `login`, `request` (and the positional
-shorthand), `logout`, `devices`, `extend`, `end`, `approvals`, `approve`,
-`deny`, `version` and `help`. Status, watch, history and remaining commands
-ship in follow-up tickets on the same shared client, endpoint, output,
-exit-code and credential-store plumbing.
+shorthand), `logout`, `devices`, `status`, `show`, `watch`, `history`,
+`extend`, `end`, `approvals`, `approve`, `deny`, `completion`, `version` and
+`help`. Remaining commands ship in follow-up tickets on the same shared client,
+endpoint, output, exit-code and credential-store plumbing.
+
+Flags may appear before or after positional arguments (for example
+`jitguard show AR#... --json`).
 
 ## Releasing
 
