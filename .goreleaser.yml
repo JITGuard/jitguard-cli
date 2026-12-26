@@ -1,0 +1,72 @@
+# GoReleaser configuration for the JIT Guard CLI.
+#
+# CI verifies cross-platform static builds and `goreleaser check`. The Release
+# workflow runs `goreleaser release --clean --skip=publish` with
+# GORELEASER_CURRENT_TAG set to semantic-release's tag. That override matters:
+# when a stable tag and a prerelease tag point at the same commit, GoReleaser's
+# own detection can pick the prerelease and build the wrong asset names.
+# GoReleaser builds and signs the artifacts; semantic-release creates the
+# GitHub Release as a draft, uploads the assets, then publishes it.
+version: 2
+
+project_name: jitguard
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: jitguard
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    binary: jitguard
+
+archives:
+  - formats:
+      - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+signs:
+  - artifacts: checksum
+    args:
+      - "--batch"
+      - "--pinentry-mode"
+      - "loopback"
+      # The passphrase is read from a file in the ephemeral runner, never an
+      # argument or an environment variable.
+      - "--passphrase-file"
+      - "{{ .Env.GPG_PASSPHRASE_FILE }}"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+
+release:
+  # semantic-release creates and publishes the GitHub Release. Keep this draft
+  # so a manual `goreleaser release` can never publish an un-reviewed release.
+  draft: true
+
+# semantic-release owns the release notes.
+changelog:
+  disable: true

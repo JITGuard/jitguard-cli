@@ -1,0 +1,943 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/JITGuard/jitguard-cli/internal/cli"
+	"github.com/JITGuard/jitguard-cli/internal/credstore"
+	"github.com/zalando/go-keyring"
+)
+
+const (
+	testVersion   = "0.1.0"
+	testAccess    = "jgi_cli_at_secret-access-token"
+	testRefresh   = "jgi_cli_rt_secret-refresh-token"
+	testUserCode  = "ABCD-EFGH"
+	testPhrase    = "amber-otter-harbor"
+	testDevice    = "jgi_cli_dc_secret-device-code"
+	testSessionID = "session-1"
+)
+
+var fixedNow = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+type fakeStore struct {
+	mu      sync.Mutex
+	creds   credstore.Credentials
+	saved   []credstore.Credentials
+	present bool
+	saveErr error
+}
+
+func (f *fakeStore) Save(_ context.Context, credentials credstore.Credentials) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.creds = credentials
+	f.saved = append(f.saved, credentials)
+	f.present = true
+	return nil
+}
+
+func (f *fakeStore) Load(_ context.Context) (credstore.Credentials, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.present {
+		return credstore.Credentials{}, credstore.ErrNotFound
+	}
+	return f.creds, nil
+}
+
+func (f *fakeStore) Delete(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.present = false
+	return nil
+}
+
+func (f *fakeStore) snapshot() (creds credstore.Credentials, saves int, present bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.creds, len(f.saved), f.present
+}
+
+type fakeSleeper struct {
+	mu     sync.Mutex
+	sleeps []time.Duration
+	onWait func(context.Context, time.Duration) error
+}
+
+func (f *fakeSleeper) Sleep(ctx context.Context, duration time.Duration) error {
+	f.mu.Lock()
+	f.sleeps = append(f.sleeps, duration)
+	onWait := f.onWait
+	f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if onWait != nil {
+		return onWait(ctx, duration)
+	}
+	return nil
+}
+
+func (f *fakeSleeper) durations() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.sleeps...)
+}
+
+type harness struct {
+	t       *testing.T
+	server  *httptest.Server
+	deps    cli.Deps
+	stdout  bytes.Buffer
+	stderr  bytes.Buffer
+	store   *fakeStore
+	sleeper *fakeSleeper
+	env     map[string]string
+	now     time.Time
+}
+
+func newHarness(t *testing.T, handler http.Handler) *harness {
+	t.Helper()
+	h := &harness{
+		t:       t,
+		server:  httptest.NewServer(handler),
+		store:   &fakeStore{},
+		sleeper: &fakeSleeper{},
+		env:     map[string]string{},
+		now:     fixedNow,
+	}
+	t.Cleanup(h.server.Close)
+	h.deps = cli.Deps{
+		Version:    testVersion,
+		Getenv:     func(key string) string { return h.env[key] },
+		Hostname:   func() (string, error) { return "laptop-1", nil },
+		Platform:   "linux/amd64",
+		HTTPClient: h.server.Client(),
+		Store:      h.store,
+		Sleep:      h.sleeper.Sleep,
+		Now:        func() time.Time { return h.now },
+	}
+	return h
+}
+
+func (h *harness) run(args ...string) int {
+	h.t.Helper()
+	h.stdout.Reset()
+	h.stderr.Reset()
+	h.deps.Stdout = &h.stdout
+	h.deps.Stderr = &h.stderr
+	return cli.New(h.deps).Run(context.Background(), args)
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any, headers map[string]string) {
+	for key, value := range headers {
+		w.Header().Set(key, value)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if body != nil {
+		_ = json.NewEncoder(w).Encode(body)
+	}
+}
+
+func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type":      "https://api.jitguard.com/problems/test",
+		"title":     http.StatusText(status),
+		"status":    status,
+		"detail":    detail,
+		"error":     code,
+		"requestId": "req-test",
+	})
+}
+
+func deviceBody(deviceCode, userCode, phrase string) map[string]any {
+	return map[string]any{
+		"deviceCode":          deviceCode,
+		"userCode":            userCode,
+		"phrase":              phrase,
+		"expiresInSeconds":    120,
+		"pollIntervalSeconds": 2,
+		"expiresAt":           "2026-12-01T10:02:00.000Z",
+	}
+}
+
+func tokenBody(sessionID string) map[string]any {
+	return map[string]any{
+		"accessToken":          testAccess,
+		"refreshToken":         testRefresh,
+		"tokenType":            "Bearer",
+		"accessTokenExpiresAt": "2026-12-01T10:15:00.000Z",
+		"expiresInSeconds":     900,
+		"sessionId":            sessionID,
+	}
+}
+
+func decodeBody(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+	var body map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		t.Errorf("decode request body: %v", err)
+	}
+	return body
+}
+
+func TestLoginApprovalStoresCredentialsAndPrintsInstruction(t *testing.T) {
+	var mu sync.Mutex
+	deviceCalls := 0
+	tokenCalls := 0
+	var tokenBodies []map[string]any
+	var userAgents, versionHeaders []string
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		userAgents = append(userAgents, r.Header.Get("User-Agent"))
+		versionHeaders = append(versionHeaders, r.Header.Get("X-JitGuard-CLI-Version"))
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			body := decodeBody(t, r)
+			if body["deviceLabel"] != "laptop-1" || body["platform"] != "linux/amd64" || body["cliVersion"] != testVersion {
+				t.Errorf("device request body = %v", body)
+			}
+			mu.Lock()
+			deviceCalls++
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), map[string]string{
+				"X-JitGuard-CLI-Latest-Version":  testVersion,
+				"X-JitGuard-CLI-Minimum-Version": testVersion,
+			})
+		case "/api/v1/cli/auth/token":
+			body := decodeBody(t, r)
+			mu.Lock()
+			tokenCalls++
+			call := tokenCalls
+			tokenBodies = append(tokenBodies, body)
+			mu.Unlock()
+			if call == 1 {
+				writeProblem(w, http.StatusBadRequest, "authorization_pending", "The enrolment is still awaiting confirmation")
+				return
+			}
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), map[string]string{
+				"X-JitGuard-CLI-Latest-Version":  testVersion,
+				"X-JitGuard-CLI-Minimum-Version": testVersion,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q stdout=%q", code, h.stderr.String(), h.stdout.String())
+	}
+	mu.Lock()
+	devices, tokens := deviceCalls, tokenCalls
+	mu.Unlock()
+	if devices != 1 || tokens != 2 {
+		t.Fatalf("device calls = %d, token calls = %d, want 1 and 2", devices, tokens)
+	}
+	if got := tokenBodies[0]; got["grantType"] != "device_code" || got["deviceCode"] != testDevice {
+		t.Fatalf("first token poll body = %v", got)
+	}
+	// The second poll should be at least one poll interval after the first.
+	sleeps := h.sleeper.durations()
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
+		t.Fatalf("sleeps = %v, want [2s 2s]", sleeps)
+	}
+	for i, userAgent := range userAgents {
+		if userAgent != "jitguard-cli/"+testVersion {
+			t.Fatalf("request %d User-Agent = %q, want jitguard-cli/%s", i, userAgent, testVersion)
+		}
+		if versionHeaders[i] != testVersion {
+			t.Fatalf("request %d X-JitGuard-CLI-Version = %q, want %s", i, versionHeaders[i], testVersion)
+		}
+	}
+
+	stdout := h.stdout.String()
+	for _, want := range []string{"/jit enroll " + testUserCode, testUserCode, testPhrase, "Logged in"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, testAccess) || strings.Contains(stdout, testRefresh) || strings.Contains(h.stderr.String(), testAccess) || strings.Contains(h.stderr.String(), testRefresh) {
+		t.Fatalf("token leaked to output: stdout=%q stderr=%q", stdout, h.stderr.String())
+	}
+	if strings.Contains(stdout, "newer JITGuard CLI") {
+		t.Fatalf("version warning polluted stdout: %q", stdout)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", h.stderr.String())
+	}
+
+	creds, saves, present := h.store.snapshot()
+	if !present || saves != 1 {
+		t.Fatalf("store present = %v, saves = %d, want true and 1", present, saves)
+	}
+	want := credstore.Credentials{
+		SessionID:            testSessionID,
+		AccessToken:          testAccess,
+		RefreshToken:         testRefresh,
+		TokenType:            "Bearer",
+		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
+	}
+	if !reflect.DeepEqual(creds, want) {
+		t.Fatalf("stored credentials = %+v, want %+v", creds, want)
+	}
+}
+
+func TestLoginSlowDownBacksOffByFiveSeconds(t *testing.T) {
+	var mu sync.Mutex
+	tokenCalls := 0
+	var tokenBodies []map[string]any
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		case "/api/v1/cli/auth/token":
+			body := decodeBody(t, r)
+			mu.Lock()
+			tokenCalls++
+			call := tokenCalls
+			tokenBodies = append(tokenBodies, body)
+			mu.Unlock()
+			if call == 1 {
+				writeProblem(w, http.StatusBadRequest, "slow_down", "Polling too fast; wait for the advertised interval")
+				return
+			}
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), nil)
+		}
+	})
+
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	mu.Lock()
+	tokens := tokenCalls
+	mu.Unlock()
+	if tokens != 2 {
+		t.Fatalf("token calls = %d, want 2", tokens)
+	}
+	if len(tokenBodies) != 2 || tokenBodies[0]["deviceCode"] != testDevice || tokenBodies[1]["deviceCode"] != testDevice {
+		t.Fatalf("token bodies = %v, want same device code", tokenBodies)
+	}
+	sleeps := h.sleeper.durations()
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 7*time.Second {
+		t.Fatalf("sleeps = %v, want [2s 7s] (advertised interval, then +5s slow_down)", sleeps)
+	}
+	if _, saves, present := h.store.snapshot(); !present || saves != 1 {
+		t.Fatalf("credentials not saved after slow_down recovery: present=%v saves=%d", present, saves)
+	}
+}
+
+func TestLoginExpiryReissuesAndReprintsNewCode(t *testing.T) {
+	var mu sync.Mutex
+	deviceCalls := 0
+	tokenCalls := 0
+	var deviceBodies []map[string]any
+	userCodes := []string{"AAAA-AAAA", "BBBB-BBBB"}
+	phrases := []string{"first-phrase-here", "second-phrase-here"}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			body := decodeBody(t, r)
+			mu.Lock()
+			call := deviceCalls
+			deviceCalls++
+			deviceBodies = append(deviceBodies, body)
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, deviceBody(fmt.Sprintf("device-%d", call+1), userCodes[call], phrases[call]), nil)
+		case "/api/v1/cli/auth/token":
+			mu.Lock()
+			tokenCalls++
+			call := tokenCalls
+			mu.Unlock()
+			if call == 1 {
+				writeProblem(w, http.StatusBadRequest, "expired_token", "The enrolment code has expired. Run jitguard login again.")
+				return
+			}
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), nil)
+		}
+	})
+
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	mu.Lock()
+	devices, tokens := deviceCalls, tokenCalls
+	mu.Unlock()
+	if devices != 2 || tokens != 2 {
+		t.Fatalf("device calls = %d, token calls = %d, want 2 and 2", devices, tokens)
+	}
+	if len(deviceBodies) != 2 || !reflect.DeepEqual(deviceBodies[0], deviceBodies[1]) {
+		t.Fatalf("device request bodies = %v, want identical metadata on reissue", deviceBodies)
+	}
+	if !reflect.DeepEqual(h.sleeper.durations(), []time.Duration{2 * time.Second, 2 * time.Second}) {
+		t.Fatalf("sleeps = %v, want one interval per poll", h.sleeper.durations())
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{
+		"/jit enroll AAAA-AAAA", phrases[0],
+		"/jit enroll BBBB-BBBB", phrases[1],
+		"expired", "new code",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, testAccess) || strings.Contains(stdout, testRefresh) {
+		t.Fatalf("token leaked to stdout: %q", stdout)
+	}
+	if _, saves, present := h.store.snapshot(); !present || saves != 1 {
+		t.Fatalf("credentials not saved once after eventual approval: present=%v saves=%d", present, saves)
+	}
+}
+
+func TestLoginExpiryStopsAfterBoundedReissues(t *testing.T) {
+	var mu sync.Mutex
+	deviceCalls := 0
+	tokenCalls := 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			mu.Lock()
+			call := deviceCalls
+			deviceCalls++
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, deviceBody(
+				fmt.Sprintf("device-%d", call+1),
+				fmt.Sprintf("CODE-%04d", call+1),
+				fmt.Sprintf("phrase-%d", call+1),
+			), nil)
+		case "/api/v1/cli/auth/token":
+			mu.Lock()
+			tokenCalls++
+			mu.Unlock()
+			writeProblem(w, http.StatusBadRequest, "expired_token", "The enrolment code has expired. Run jitguard login again.")
+		}
+	})
+
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	mu.Lock()
+	devices, tokens := deviceCalls, tokenCalls
+	mu.Unlock()
+	if devices != 4 || tokens != 4 {
+		t.Fatalf("device calls = %d, token calls = %d, want 4 and 4 (initial code + 3 reissues)", devices, tokens)
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(strings.ToLower(stderr), "expired") || !strings.Contains(stderr, "jitguard login") {
+		t.Fatalf("stderr = %q, want clear expiry and next-step message", stderr)
+	}
+	if _, saves, present := h.store.snapshot(); present || saves != 0 {
+		t.Fatalf("credentials stored despite expiry: present=%v saves=%d", present, saves)
+	}
+	if strings.Contains(h.stdout.String(), testAccess) || strings.Contains(stderr, testAccess) {
+		t.Fatalf("token leaked on expiry: stdout=%q stderr=%q", h.stdout.String(), stderr)
+	}
+}
+
+func TestLoginAccessDeniedFailsClearlyWithoutStoring(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		case "/api/v1/cli/auth/token":
+			writeProblem(w, http.StatusBadRequest, "access_denied", "The enrolment was refused.")
+		}
+	})
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "denied") || !strings.Contains(stderr, "Slack") {
+		t.Fatalf("stderr = %q, want clear access denied message", stderr)
+	}
+	if _, saves, present := h.store.snapshot(); present || saves != 0 {
+		t.Fatalf("credentials stored after access_denied: present=%v saves=%d", present, saves)
+	}
+}
+
+func TestLoginVersionWarningGoesToStderrAndKeepsJSONClean(t *testing.T) {
+	newHandler := func() http.Handler {
+		tokenCalls := 0
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			headers := map[string]string{
+				"X-JitGuard-CLI-Latest-Version":  "0.2.0",
+				"X-JitGuard-CLI-Minimum-Version": "0.1.0",
+			}
+			switch r.URL.Path {
+			case "/api/v1/cli/auth/device":
+				writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), headers)
+			case "/api/v1/cli/auth/token":
+				tokenCalls++
+				if tokenCalls == 1 {
+					w.Header().Set("X-JitGuard-CLI-Latest-Version", "0.2.0")
+					w.Header().Set("X-JitGuard-CLI-Minimum-Version", "0.1.0")
+					writeProblem(w, http.StatusBadRequest, "authorization_pending", "still pending")
+					return
+				}
+				writeJSON(w, http.StatusOK, tokenBody(testSessionID), headers)
+			}
+		})
+	}
+
+	t.Run("human", func(t *testing.T) {
+		h := newHarness(t, newHandler())
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		stderr := h.stderr.String()
+		if !strings.Contains(stderr, "newer JITGuard CLI") || !strings.Contains(stderr, "0.2.0") {
+			t.Fatalf("stderr = %q, want newer-version warning", stderr)
+		}
+		if strings.Count(stderr, "newer JITGuard CLI") != 1 {
+			t.Fatalf("stderr warning count = %d, want 1: %q", strings.Count(stderr, "newer JITGuard CLI"), stderr)
+		}
+		if strings.Contains(h.stdout.String(), "newer JITGuard CLI") {
+			t.Fatalf("version warning polluted stdout: %q", h.stdout.String())
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		h := newHarness(t, newHandler())
+		code := h.run("login", "--json", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		lines := nonEmptyLines(h.stdout.String())
+		if len(lines) != 2 {
+			t.Fatalf("stdout JSON lines = %d, want 2: %q", len(lines), h.stdout.String())
+		}
+		var events []map[string]any
+		for _, line := range lines {
+			var event map[string]any
+			if err := json.Unmarshal([]byte(line), &event); err != nil {
+				t.Fatalf("stdout line is not valid JSON: %q: %v", line, err)
+			}
+			events = append(events, event)
+		}
+		if events[0]["event"] != "device_authorization" || events[0]["userCode"] != testUserCode || events[0]["phrase"] != testPhrase || events[0]["instruction"] != "/jit enroll "+testUserCode {
+			t.Fatalf("first JSON event = %v", events[0])
+		}
+		if events[1]["event"] != "logged_in" || events[1]["sessionId"] != testSessionID {
+			t.Fatalf("second JSON event = %v", events[1])
+		}
+		stdout := h.stdout.String()
+		if strings.Contains(stdout, testAccess) || strings.Contains(stdout, testRefresh) {
+			t.Fatalf("tokens leaked into JSON stdout: %q", stdout)
+		}
+		if strings.Contains(stdout, "newer JITGuard CLI") || strings.Contains(stdout, "Warning:") {
+			t.Fatalf("warning leaked into JSON stdout: %q", stdout)
+		}
+		if !strings.Contains(h.stderr.String(), "newer JITGuard CLI") {
+			t.Fatalf("stderr = %q, want version warning on stderr", h.stderr.String())
+		}
+	})
+}
+
+func TestLoginHTTP426PrintsUpgradeInstructionAndExitsNonZero(t *testing.T) {
+	tests := []struct {
+		name      string
+		failToken bool
+	}{
+		{name: "device authorization", failToken: false},
+		{name: "token poll", failToken: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json")
+				if tt.failToken && r.URL.Path == "/api/v1/cli/auth/device" {
+					writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+					return
+				}
+				if r.URL.Path != "/api/v1/cli/auth/device" && r.URL.Path != "/api/v1/cli/auth/token" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
+				w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
+				writeProblem(w, http.StatusUpgradeRequired, "cli_version_unsupported", "JITGuard CLI 0.1.0 is below the minimum supported version 1.0.0. Upgrade the CLI to continue.")
+			})
+			h := newHarness(t, handler)
+			code := h.run("login", "--endpoint", h.server.URL)
+			if code != 4 {
+				t.Fatalf("exit code = %d, want 4; stderr=%q", code, h.stderr.String())
+			}
+			stderr := h.stderr.String()
+			for _, want := range []string{"minimum supported version 1.0.0", "1.2.0", "Upgrade"} {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("stderr = %q, want it to contain %q", stderr, want)
+				}
+			}
+			if _, saves, present := h.store.snapshot(); present || saves != 0 {
+				t.Fatalf("credentials stored after 426: present=%v saves=%d", present, saves)
+			}
+			if strings.Contains(h.stdout.String(), testAccess) || strings.Contains(stderr, testAccess) {
+				t.Fatalf("token leaked on 426: stdout=%q stderr=%q", h.stdout.String(), stderr)
+			}
+		})
+	}
+
+	t.Run("json mode keeps stdout empty", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
+			w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
+			writeProblem(w, http.StatusUpgradeRequired, "cli_version_unsupported", "below minimum")
+		})
+		h := newHarness(t, handler)
+		code := h.run("--json", "login", "--endpoint", h.server.URL)
+		if code != 4 {
+			t.Fatalf("exit code = %d, want 4; stderr=%q", code, h.stderr.String())
+		}
+		if h.stdout.Len() != 0 {
+			t.Fatalf("stdout = %q, want empty on refused login", h.stdout.String())
+		}
+		if !strings.Contains(h.stderr.String(), "minimum supported version 1.0.0") {
+			t.Fatalf("stderr = %q, want upgrade instruction", h.stderr.String())
+		}
+	})
+}
+
+func TestLoginKeyringAndFileFallbackStorage(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		case "/api/v1/cli/auth/token":
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), nil)
+		}
+	})
+
+	t.Run("keyring", func(t *testing.T) {
+		ring := newTestKeyring()
+		h := newHarness(t, handler)
+		h.deps.Store = credstore.NewKeyringStore(ring, credstore.ServiceName, credstore.AccountName)
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		if len(ring.items) != 1 {
+			t.Fatalf("keyring items = %d, want 1", len(ring.items))
+		}
+		if h.stderr.Len() != 0 {
+			t.Fatalf("stderr = %q, want no fallback warning when keyring works", h.stderr.String())
+		}
+		var stored credstore.Credentials
+		for _, secret := range ring.items {
+			if err := json.Unmarshal([]byte(secret), &stored); err != nil {
+				t.Fatalf("keyring secret decode: %v", err)
+			}
+		}
+		if stored.SessionID != testSessionID || stored.AccessToken != testAccess || stored.RefreshToken != testRefresh {
+			t.Fatalf("keyring credentials = %+v", stored)
+		}
+	})
+
+	t.Run("file fallback", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "jitguard-cli", "credentials.json")
+		ring := newTestKeyring()
+		ring.getErr = errors.New("secret service is unavailable: no session bus")
+		h := newHarness(t, handler)
+		h.deps.Store = nil
+		h.deps.OpenStore = func(warn func(string)) (credstore.Store, error) {
+			return credstore.OpenWith(warn, ring, path)
+		}
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		stderr := h.stderr.String()
+		if !strings.Contains(stderr, "Warning:") || !strings.Contains(stderr, "OS keychain is unavailable") || !strings.Contains(stderr, path) {
+			t.Fatalf("stderr = %q, want visible fallback warning with path", stderr)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat(%s) error = %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("fallback file mode = %o, want 600", got)
+		}
+		if len(ring.items) != 0 {
+			t.Fatalf("keyring items = %d, want 0 on fallback", len(ring.items))
+		}
+	})
+}
+
+func TestLoginNetworkErrorsAreClearAndBounded(t *testing.T) {
+	t.Run("unreachable endpoint", func(t *testing.T) {
+		h := newHarness(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		h.server.Close()
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+		}
+		if !strings.Contains(h.stderr.String(), "could not reach JITGuard") {
+			t.Fatalf("stderr = %q, want clear unreachable error", h.stderr.String())
+		}
+		if _, saves, present := h.store.snapshot(); present || saves != 0 {
+			t.Fatalf("credentials stored after network failure: present=%v saves=%d", present, saves)
+		}
+	})
+
+	t.Run("poll transport failure is bounded", func(t *testing.T) {
+		var mu sync.Mutex
+		tokenCalls := 0
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/cli/auth/device":
+				writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+			case "/api/v1/cli/auth/token":
+				mu.Lock()
+				tokenCalls++
+				mu.Unlock()
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+				conn, _, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("Hijack() error = %v", err)
+					return
+				}
+				_ = conn.Close()
+			}
+		})
+		h := newHarness(t, handler)
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+		}
+		mu.Lock()
+		calls := tokenCalls
+		mu.Unlock()
+		if calls != 3 {
+			t.Fatalf("token calls = %d, want 3 (initial + 2 retries)", calls)
+		}
+		stderr := h.stderr.String()
+		if !strings.Contains(stderr, "could not reach JITGuard") || !strings.Contains(stderr, "3 network attempts") {
+			t.Fatalf("stderr = %q, want bounded network failure message", stderr)
+		}
+		if _, saves, present := h.store.snapshot(); present || saves != 0 {
+			t.Fatalf("credentials stored after network failures: present=%v saves=%d", present, saves)
+		}
+	})
+}
+
+func TestLoginStorageFailureExitsNonZeroWithoutLeakingTokens(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		case "/api/v1/cli/auth/token":
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), nil)
+		}
+	})
+	h := newHarness(t, handler)
+	h.store.saveErr = errors.New("keychain is locked")
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "credentials could not be stored") || !strings.Contains(stderr, "keychain is locked") {
+		t.Fatalf("stderr = %q, want clear storage failure", stderr)
+	}
+	if strings.Contains(stderr, testAccess) || strings.Contains(stderr, testRefresh) || strings.Contains(h.stdout.String(), testAccess) || strings.Contains(h.stdout.String(), testRefresh) {
+		t.Fatalf("token leaked on storage failure: stdout=%q stderr=%q", h.stdout.String(), stderr)
+	}
+}
+
+func TestLoginEndpointOverrideFromEnvironmentAndFlag(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		case "/api/v1/cli/auth/token":
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), nil)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		h := newHarness(t, handler)
+		h.env["JITGUARD_ENDPOINT"] = h.server.URL
+		code := h.run("login")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		if _, saves, _ := h.store.snapshot(); saves != 1 {
+			t.Fatalf("store saves = %d, want 1", saves)
+		}
+	})
+
+	t.Run("flag overrides environment", func(t *testing.T) {
+		h := newHarness(t, handler)
+		h.env["JITGUARD_ENDPOINT"] = "http://127.0.0.1:1"
+		code := h.run("login", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+	})
+}
+
+func TestLoginRejectsTokenFlagsAndPositionalArguments(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("server must not be called on usage error: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	})
+
+	t.Run("token flag is undefined", func(t *testing.T) {
+		h := newHarness(t, handler)
+		code := h.run("login", "--access-token", "leak", "--endpoint", h.server.URL)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+		}
+		if !strings.Contains(h.stderr.String(), "flag provided but not defined") {
+			t.Fatalf("stderr = %q, want unknown flag error", h.stderr.String())
+		}
+	})
+
+	t.Run("positional argument", func(t *testing.T) {
+		h := newHarness(t, handler)
+		code := h.run("login", "extra", "--endpoint", h.server.URL)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+		}
+		if !strings.Contains(h.stderr.String(), "does not accept positional arguments") {
+			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
+		}
+	})
+}
+
+func TestLoginInterruptedExitCode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/cli/auth/device":
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
+		default:
+			writeProblem(w, http.StatusBadRequest, "authorization_pending", "pending")
+		}
+	})
+	h := newHarness(t, handler)
+	h.sleeper.onWait = func(context.Context, time.Duration) error {
+		cancel()
+		return context.Canceled
+	}
+	h.deps.Stdout = &h.stdout
+	h.deps.Stderr = &h.stderr
+	code := cli.New(h.deps).Run(ctx, []string{"login", "--endpoint", h.server.URL})
+	if code != 130 {
+		t.Fatalf("exit code = %d, want 130; stderr=%q", code, h.stderr.String())
+	}
+	if _, saves, present := h.store.snapshot(); present || saves != 0 {
+		t.Fatalf("credentials stored after interruption: present=%v saves=%d", present, saves)
+	}
+}
+
+func TestVersionCommandAndGlobalFlags(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("server must not be called for version: %s", r.URL.Path)
+	})
+	h := newHarness(t, handler)
+
+	if code := h.run("version"); code != 0 || strings.TrimSpace(h.stdout.String()) != "jitguard "+testVersion {
+		t.Fatalf("version: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if code := h.run("--json", "version"); code != 0 {
+		t.Fatalf("json version: code=%d stderr=%q", code, h.stderr.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("version --json stdout = %q: %v", h.stdout.String(), err)
+	}
+	if body["version"] != testVersion {
+		t.Fatalf("version JSON = %v", body)
+	}
+	if code := h.run("help"); code != 0 || !strings.Contains(h.stdout.String(), "login") {
+		t.Fatalf("help: code=%d stdout=%q", code, h.stdout.String())
+	}
+	if code := h.run("--help"); code != 0 || !strings.Contains(h.stdout.String(), "Usage: jitguard") {
+		t.Fatalf("--help: code=%d stdout=%q", code, h.stdout.String())
+	}
+	if code := h.run("login", "--help"); code != 0 || !strings.Contains(h.stdout.String(), "jitguard login") {
+		t.Fatalf("login --help: code=%d stdout=%q", code, h.stdout.String())
+	}
+}
+
+func nonEmptyLines(value string) []string {
+	var lines []string
+	for _, line := range strings.Split(value, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+type testKeyring struct {
+	items  map[string]string
+	getErr error
+}
+
+func newTestKeyring() *testKeyring {
+	return &testKeyring{items: map[string]string{}}
+}
+
+func (k *testKeyring) key(service, user string) string { return service + "\x00" + user }
+
+func (k *testKeyring) Get(service, user string) (string, error) {
+	if k.getErr != nil {
+		return "", k.getErr
+	}
+	value, ok := k.items[k.key(service, user)]
+	if !ok {
+		return "", keyring.ErrNotFound
+	}
+	return value, nil
+}
+
+func (k *testKeyring) Set(service, user, secret string) error {
+	k.items[k.key(service, user)] = secret
+	return nil
+}
+
+func (k *testKeyring) Delete(service, user string) error {
+	delete(k.items, k.key(service, user))
+	return nil
+}

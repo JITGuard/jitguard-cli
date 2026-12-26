@@ -1,0 +1,95 @@
+# JIT Guard CLI
+
+`jitguard` lets engineers request, extend, end and approve temporary access
+from the terminal — including over SSH, on headless Linux and from scripts.
+This repository is the CLI's own Go module and release pipeline; it consumes
+the versioned public CLI API at `/api/v1/cli/...` (ADR-0039).
+
+## Install
+
+Build from source with Go 1.25.8 or newer:
+
+```sh
+go build ./...
+# or install the binary into $GOBIN
+go install github.com/JITGuard/jitguard-cli@latest
+```
+
+Released versions publish static binaries for macOS, Linux and Windows on
+`amd64` and `arm64` as GitHub Release archives (`jitguard_<version>_<os>_<arch>.zip`),
+with `SHA256SUMS` and a detached signature. Install scripts and a Homebrew tap
+follow in the release/distribution work; until then download the archive for
+your OS/architecture from GitHub Releases, verify the checksum, and place
+`jitguard` (or `jitguard.exe`) on your `PATH`.
+
+## Sign in
+
+```sh
+jitguard login
+```
+
+The command prints a short code, a phrase and the instruction to run
+`/jit enroll <code>` in Slack. Confirm the request in Slack after checking the
+phrase; the CLI polls until approval, reports any newer CLI version on stderr,
+and stores a CLI session:
+
+- In the OS keychain: macOS Keychain, Windows Credential Manager or Linux
+  Secret Service (pure-Go keyring; no cgo).
+- Where no keychain is available (headless Linux, containers, SSH), a `0600`
+  file (user-only ACL on Windows) at the per-user config directory, with a
+  visible warning on stderr.
+
+Tokens are never accepted as command-line flags and never printed or logged.
+When a login code expires mid-login, the CLI quietly requests and prints a new
+one, up to a bounded number of reissues, before exiting non-zero.
+
+The login flow calls `POST /api/v1/cli/auth/device` and
+`POST /api/v1/cli/auth/token` on the production origin
+`https://app.jitguard.com`. Point at another environment with `--endpoint` or
+`JITGUARD_ENDPOINT`:
+
+```sh
+jitguard login --endpoint https://dev.app.jitguard.com
+# or
+JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
+```
+
+## Compatibility
+
+Every request sends `User-Agent: jitguard-cli/<version>` and
+`X-JitGuard-CLI-Version: <version>`. Every response's
+`X-JitGuard-CLI-Latest-Version` header triggers a one-time warning on stderr
+when a newer CLI exists, without touching stdout. If the server refuses the
+CLI with HTTP 426, the CLI prints the minimum supported version and upgrade
+instruction and exits with code `4`.
+
+## Scripting
+
+`--json` writes machine-readable JSON to stdout (newline-delimited events for
+`login`), keeping warnings and errors on stderr so stdout stays clean.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Success |
+| `1` | Command failed (network error, denial, expiry, storage failure) |
+| `2` | Usage or configuration error |
+| `3` | Pending (reserved for asynchronous request commands) |
+| `4` | Upgrade required (server returned HTTP 426) |
+| `130` | Interrupted (Ctrl-C / SIGTERM) |
+
+Commands currently available: `login`, `version` and `help`. Request, status,
+approval and device-management commands ship in follow-up tickets on the same
+shared client, endpoint, output, exit-code and credential-store plumbing.
+
+## Development
+
+```sh
+go test ./...
+go vet ./...
+gofmt -l .
+```
+
+CI runs formatting, vet, build, tests and cross-platform snapshot builds for
+`darwin`, `linux` and `windows` on `amd64` and `arm64`. Releases use
+semantic-release with GoReleaser (`.releaserc.json`, `.goreleaser.yml`), gated
+behind the `RELEASES_ENABLED` repository variable.
