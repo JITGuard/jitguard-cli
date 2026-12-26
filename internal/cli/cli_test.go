@@ -111,6 +111,41 @@ func (f *fakeSleeper) durations() []time.Duration {
 	return append([]time.Duration(nil), f.sleeps...)
 }
 
+type fakeKeyMinter struct {
+	mu   sync.Mutex
+	keys []string
+	next int
+	err  error
+}
+
+func (f *fakeKeyMinter) mint() (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return "", f.err
+	}
+	if f.next < len(f.keys) {
+		key := f.keys[f.next]
+		f.next++
+		return key, nil
+	}
+	f.next++
+	return fmt.Sprintf("test-idempotency-key-%d", f.next), nil
+}
+
+func (f *fakeKeyMinter) set(keys ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append([]string(nil), keys...)
+	f.next = 0
+}
+
+func (f *fakeKeyMinter) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 type harness struct {
 	t       *testing.T
 	server  *httptest.Server
@@ -119,6 +154,7 @@ type harness struct {
 	stderr  bytes.Buffer
 	store   *fakeStore
 	sleeper *fakeSleeper
+	keys    *fakeKeyMinter
 	env     map[string]string
 	now     time.Time
 }
@@ -130,19 +166,21 @@ func newHarness(t *testing.T, handler http.Handler) *harness {
 		server:  httptest.NewServer(handler),
 		store:   newFakeStore(),
 		sleeper: &fakeSleeper{},
+		keys:    &fakeKeyMinter{},
 		env:     map[string]string{},
 		now:     fixedNow,
 	}
 	t.Cleanup(h.server.Close)
 	h.deps = cli.Deps{
-		Version:    testVersion,
-		Getenv:     func(key string) string { return h.env[key] },
-		Hostname:   func() (string, error) { return "laptop-1", nil },
-		Platform:   "linux/amd64",
-		HTTPClient: h.server.Client(),
-		Store:      h.store,
-		Sleep:      h.sleeper.Sleep,
-		Now:        func() time.Time { return h.now },
+		Version:           testVersion,
+		Getenv:            func(key string) string { return h.env[key] },
+		Hostname:          func() (string, error) { return "laptop-1", nil },
+		Platform:          "linux/amd64",
+		HTTPClient:        h.server.Client(),
+		Store:             h.store,
+		Sleep:             h.sleeper.Sleep,
+		Now:               func() time.Time { return h.now },
+		NewIdempotencyKey: h.keys.mint,
 	}
 	return h
 }
@@ -167,24 +205,25 @@ func writeJSON(w http.ResponseWriter, status int, body any, headers map[string]s
 	}
 }
 
-func writeProblemWithHeaders(w http.ResponseWriter, status int, code, detail string, headers map[string]string) {
-	for key, value := range headers {
-		w.Header().Set(key, value)
-	}
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(api.Problem{
+func testProblem(status int, code api.ErrorCode, detail string) api.Problem {
+	return api.Problem{
 		Type:      "https://api.jitguard.com/problems/test",
 		Title:     http.StatusText(status),
 		Status:    status,
 		Detail:    detail,
 		Error:     code,
 		RequestID: "req-test",
-	})
+	}
 }
 
-func writeProblem(w http.ResponseWriter, status int, code, detail string) {
-	writeProblemWithHeaders(w, status, code, detail, nil)
+func writeProblem(w http.ResponseWriter, status int, code api.ErrorCode, detail string) {
+	writeProblemResponse(w, testProblem(status, code, detail))
+}
+
+func writeProblemResponse(w http.ResponseWriter, body api.Problem) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(body.Status)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func deviceBody(deviceCode, userCode, phrase string) api.DeviceAuthorizationResponse {
@@ -226,7 +265,7 @@ type loginEvent struct {
 	ReissueNumber int    `json:"reissueNumber"`
 }
 
-func decodeJSON[T any](t *testing.T, r *http.Request) T {
+func decodeRequestBody[T any](t *testing.T, r *http.Request) T {
 	t.Helper()
 	var body T
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -256,14 +295,14 @@ func newApprovalHandler(t *testing.T, pendingPolls int) (http.Handler, *loginRec
 		headers := versionHeaders(testVersion, testVersion)
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
-			body := decodeJSON[api.DeviceAuthorizationRequest](t, r)
+			body := decodeRequestBody[api.DeviceAuthorizationRequest](t, r)
 			rec.mu.Lock()
 			rec.deviceCalls++
 			rec.deviceBodies = append(rec.deviceBodies, body)
 			rec.mu.Unlock()
 			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), headers)
 		case "/api/v1/cli/auth/token":
-			body := decodeJSON[tokenRequestBody](t, r)
+			body := decodeRequestBody[tokenRequestBody](t, r)
 			rec.mu.Lock()
 			rec.tokenCalls++
 			call := rec.tokenCalls
@@ -383,7 +422,7 @@ func TestLoginSlowDownBacksOffByFiveSeconds(t *testing.T) {
 		case "/api/v1/cli/auth/device":
 			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
 		case "/api/v1/cli/auth/token":
-			body := decodeJSON[tokenRequestBody](t, r)
+			body := decodeRequestBody[tokenRequestBody](t, r)
 			mu.Lock()
 			tokenCalls++
 			call := tokenCalls
@@ -430,7 +469,7 @@ func TestLoginExpiryReissuesAndReprintsNewCode(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
-			body := decodeJSON[api.DeviceAuthorizationRequest](t, r)
+			body := decodeRequestBody[api.DeviceAuthorizationRequest](t, r)
 			mu.Lock()
 			call := deviceCalls
 			deviceCalls++

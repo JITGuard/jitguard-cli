@@ -258,9 +258,15 @@ func TestPollDeviceTokenSendsDeviceGrantAndReturnsTokenOnApproval(t *testing.T) 
 }
 
 func TestPollDeviceTokenSurfacesContractErrorCodes(t *testing.T) {
-	codes := []string{"authorization_pending", "slow_down", "expired_token", "access_denied", "invalid_grant"}
+	codes := []api.ErrorCode{
+		api.ErrorCodeAuthorizationPending,
+		api.ErrorCodeSlowDown,
+		api.ErrorCodeExpiredToken,
+		api.ErrorCodeAccessDenied,
+		api.ErrorCodeInvalidGrant,
+	}
 	for _, code := range codes {
-		t.Run(code, func(t *testing.T) {
+		t.Run(string(code), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/problem+json")
 				w.WriteHeader(http.StatusBadRequest)
@@ -268,7 +274,7 @@ func TestPollDeviceTokenSurfacesContractErrorCodes(t *testing.T) {
 					"type":      "https://api.jitguard.com/problems/token",
 					"title":     "Bad Request",
 					"status":    400,
-					"detail":    "detail for " + code,
+					"detail":    "detail for " + string(code),
 					"error":     code,
 					"requestId": "req-1",
 				})
@@ -290,7 +296,7 @@ func TestPollDeviceTokenSurfacesContractErrorCodes(t *testing.T) {
 			if apiErr.ErrorCode() != code {
 				t.Fatalf("ErrorCode() = %q, want %q", apiErr.ErrorCode(), code)
 			}
-			if !strings.Contains(apiErr.Error(), "detail for "+code) {
+			if !strings.Contains(apiErr.Error(), "detail for "+string(code)) {
 				t.Fatalf("Error() = %q, want server detail", apiErr.Error())
 			}
 		})

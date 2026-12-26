@@ -19,7 +19,7 @@ func responseHeaders() map[string]string {
 	}
 }
 
-func requestSummary(id string) api.RequestSummary {
+func grantedRequestSummary(id string) api.RequestSummary {
 	promotion := testutil.Promotion(
 		"GRANT#evt-1",
 		"active",
@@ -39,7 +39,7 @@ func requestSummary(id string) api.RequestSummary {
 
 func requestDetail(id string) api.RequestDetail {
 	return testutil.DetailFrom(
-		requestSummary(id),
+		grantedRequestSummary(id),
 		testutil.WithRequesterDisplayName("Ada Lovelace"),
 		testutil.WithRuleID("rule-1"),
 		testutil.WithApprovalID("approval-1"),
@@ -61,7 +61,7 @@ func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
 			gotQuery[key] = strings.Join(values, ",")
 		}
 		writeJSON(t, w, http.StatusOK, api.RequestsPage{
-			Items:      []api.RequestSummary{requestSummary("AR#evt-1")},
+			Items:      []api.RequestSummary{grantedRequestSummary("AR#evt-1")},
 			NextCursor: testutil.StringPtr("cursor-next"),
 		}, responseHeaders())
 	}))

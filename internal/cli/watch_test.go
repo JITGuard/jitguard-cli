@@ -18,7 +18,7 @@ import (
 type watchResponse struct {
 	detail  api.RequestDetail
 	status  int
-	problem string
+	problem api.ErrorCode
 }
 
 func newWatchHandler(t *testing.T, responses []watchResponse) (http.Handler, func() int) {

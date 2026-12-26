@@ -59,6 +59,20 @@ func WithPromotedEmail(email string) SummaryOption {
 	return func(item *api.RequestSummary) { item.PromotedEmail = email }
 }
 
+func WithAccount(id, name string) SummaryOption {
+	return func(item *api.RequestSummary) {
+		item.AccountID = id
+		item.AccountName = name
+	}
+}
+
+func WithPermissionSet(arn, name string) SummaryOption {
+	return func(item *api.RequestSummary) {
+		item.PermissionSetARN = arn
+		item.PermissionSetName = name
+	}
+}
+
 func Summary(id, displayState string, requestedAt time.Time, opts ...SummaryOption) api.RequestSummary {
 	item := api.RequestSummary{
 		AccessRequestID:   id,

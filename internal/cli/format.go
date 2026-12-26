@@ -40,10 +40,6 @@ func formatTimestamp(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
-func durationFromSeconds(seconds int) time.Duration {
-	return time.Duration(seconds) * time.Second
-}
-
 func formatDuration(duration time.Duration) string {
 	if duration < 0 {
 		duration = 0
@@ -70,13 +66,6 @@ func formatDuration(duration time.Duration) string {
 		return fmt.Sprintf("%dh %dm", hours, minutes)
 	}
 	return fmt.Sprintf("%dh", hours)
-}
-
-func formatDurationSeconds(seconds int) string {
-	if seconds <= 0 {
-		return formatDuration(0)
-	}
-	return formatDuration(durationFromSeconds(seconds))
 }
 
 func approvalExpiryValue(summary api.RequestSummary) string {

@@ -36,6 +36,12 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
+	// Stdin supplies interactive answers when no Promotion id is given.
+	Stdin io.Reader
+	// IsTTY reports whether interactive prompting is possible.
+	IsTTY func(io.Reader) bool
+	// NewIdempotencyKey mints one fresh key per logical mutating action.
+	NewIdempotencyKey func() (string, error)
 }
 
 func (d Deps) withDefaults() Deps {
@@ -67,6 +73,15 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.Now == nil {
 		d.Now = time.Now
+	}
+	if d.Stdin == nil {
+		d.Stdin = os.Stdin
+	}
+	if d.IsTTY == nil {
+		d.IsTTY = isTerminal
+	}
+	if d.NewIdempotencyKey == nil {
+		d.NewIdempotencyKey = generateIdempotencyKey
 	}
 	return d
 }
@@ -106,10 +121,17 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(logoutCommand())
+	app.register(devicesCommand())
 	app.register(statusCommand())
 	app.register(showCommand())
 	app.register(watchCommand())
 	app.register(historyCommand())
+	app.register(extendCommand())
+	app.register(endCommand())
+	app.register(approvalsCommand())
+	app.register(approveCommand())
+	app.register(denyCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -177,7 +199,7 @@ func (inv *Invocation) NewClient() (*api.Client, error) {
 	return client, nil
 }
 
-// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401.
+// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401 or 403.
 func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, error) {
 	client, err := inv.NewClient()
 	if err != nil {
@@ -238,7 +260,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.Flags != nil {
 		command.Flags(cmdFlags)
 	}
-	if err := cmdFlags.Parse(parseCommandArgs(cmdFlags, rest[1:])); err != nil {
+	positionals, err := parseCommandFlags(cmdFlags, rest[1:])
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
 			return exitcode.OK
@@ -253,53 +276,38 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
-	inv := &Invocation{App: a, Output: out, Global: &globals, Args: cmdFlags.Args()}
+	inv := &Invocation{App: a, Output: out, Global: &globals, Args: positionals}
 	if err := command.Run(ctx, inv); err != nil {
 		return a.handleCommandError(out, command, err)
 	}
 	return exitcode.OK
 }
 
-// parseCommandArgs moves interspersed flags before positionals for flag parsing.
-func parseCommandArgs(fs *flag.FlagSet, args []string) []string {
-	flags := make([]string, 0, len(args))
-	positionals := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+// parseCommandFlags parses command flags even when they follow positional arguments.
+func parseCommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	for i, arg := range args {
 		if arg == "--" {
-			positionals = append(positionals, args[i+1:]...)
+			positionals, err := parseCommandFlags(fs, args[:i])
+			if err != nil {
+				return nil, err
+			}
+			return append(positionals, args[i+1:]...), nil
+		}
+	}
+	var positionals []string
+	remaining := args
+	for len(remaining) > 0 {
+		if err := fs.Parse(remaining); err != nil {
+			return nil, err
+		}
+		parsed := fs.Args()
+		if len(parsed) == 0 {
 			break
 		}
-		if len(arg) > 1 && arg[0] == '-' {
-			flags = append(flags, arg)
-			name, hasValue := flagName(arg)
-			if hasValue || name == "" {
-				continue
-			}
-			definition := fs.Lookup(name)
-			if definition == nil {
-				continue
-			}
-			if boolFlag, ok := definition.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
-				continue
-			}
-			if i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-			continue
-		}
-		positionals = append(positionals, arg)
+		positionals = append(positionals, parsed[0])
+		remaining = parsed[1:]
 	}
-	reordered := append(flags, "--")
-	reordered = append(reordered, positionals...)
-	return reordered
-}
-
-func flagName(arg string) (string, bool) {
-	trimmed := strings.TrimPrefix(arg[1:], "-")
-	name, _, hasValue := strings.Cut(trimmed, "=")
-	return name, hasValue
+	return positionals, nil
 }
 
 func (a *App) handleRootError(err error) int {
