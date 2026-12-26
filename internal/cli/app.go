@@ -36,6 +36,12 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
+	// IsTTY reports whether stdout is an interactive terminal (enables the request wizard).
+	IsTTY bool
+	// Stdin is the interactive input stream for the request wizard (defaults to os.Stdin).
+	Stdin io.Reader
+	// RunWizard overrides the interactive request wizard (tests).
+	RunWizard WizardRunFunc
 }
 
 func (d Deps) withDefaults() Deps {
@@ -67,6 +73,12 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.Now == nil {
 		d.Now = time.Now
+	}
+	if d.Stdin == nil {
+		d.Stdin = os.Stdin
+	}
+	if d.RunWizard == nil {
+		d.RunWizard = defaultWizardRunner(d)
 	}
 	return d
 }
@@ -106,6 +118,7 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(requestCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -131,10 +144,12 @@ func (g *GlobalOptions) register(fs *flag.FlagSet) {
 
 // Invocation is the parsed command context handed to a command's Run.
 type Invocation struct {
-	App    *App
-	Output *Output
-	Global *GlobalOptions
-	Args   []string
+	App       *App
+	Output    *Output
+	Global    *GlobalOptions
+	Args      []string
+	Reason    string
+	ReasonSet bool
 }
 
 // UsageError marks invalid invocation or configuration and exits with code 2.
@@ -213,16 +228,30 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			a.printRootUsage(a.deps.Stdout)
 			return exitcode.OK
 		}
+		if a.deps.IsTTY && !globals.JSON {
+			out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
+			inv := &Invocation{App: a, Output: out, Global: &globals}
+			if err := runRequest(ctx, inv); err != nil {
+				return a.handleCommandError(out, a.commands["request"], err)
+			}
+			return exitcode.OK
+		}
 		a.printRootUsage(a.deps.Stderr)
 		return exitcode.Usage
 	}
 
 	name := rest[0]
 	command, ok := a.commands[name]
+	if !ok && !reservedCommandNames[name] {
+		return a.runRequestInvocation(ctx, &globals, a.commands["request"], rest)
+	}
 	if !ok {
 		fmt.Fprintf(a.deps.Stderr, "Error: unknown command %q\n\n", name)
 		a.printRootUsage(a.deps.Stderr)
 		return exitcode.Usage
+	}
+	if command.Name == "request" {
+		return a.runRequestInvocation(ctx, &globals, command, rest[1:])
 	}
 
 	cmdFlags := flag.NewFlagSet("jitguard "+command.Name, flag.ContinueOnError)
@@ -253,6 +282,32 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	return exitcode.OK
 }
 
+func (a *App) runRequestInvocation(ctx context.Context, globals *GlobalOptions, command *Command, args []string) int {
+	parsed, err := parseRequestArgs(args, globals)
+	if err != nil {
+		fmt.Fprintf(a.deps.Stderr, "Error: %v\n\n", err)
+		a.printCommandUsage(a.deps.Stderr, command)
+		return exitcode.Usage
+	}
+	if globals.Help || parsed.Help {
+		a.printCommandUsage(a.deps.Stdout, command)
+		return exitcode.OK
+	}
+	out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
+	inv := &Invocation{
+		App:       a,
+		Output:    out,
+		Global:    globals,
+		Args:      parsed.Positionals,
+		Reason:    parsed.Reason,
+		ReasonSet: parsed.ReasonSet,
+	}
+	if err := command.Run(ctx, inv); err != nil {
+		return a.handleCommandError(out, command, err)
+	}
+	return exitcode.OK
+}
+
 func (a *App) handleRootError(err error) int {
 	if errors.Is(err, flag.ErrHelp) {
 		a.printRootUsage(a.deps.Stdout)
@@ -264,6 +319,10 @@ func (a *App) handleRootError(err error) int {
 }
 
 func (a *App) handleCommandError(out *Output, command *Command, err error) int {
+	var statusErr *exitStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.code
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		out.Errorf("Cancelled.")
 		return exitcode.Interrupted

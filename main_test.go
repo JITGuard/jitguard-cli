@@ -104,6 +104,27 @@ func TestCompiledBinarySmokeAgainstFakeAPI(t *testing.T) {
 		}
 	})
 
+	t.Run("request incomplete input is non-interactive without a TTY", func(t *testing.T) {
+		code, stdout, stderr := runBinary(t, binary, nil, "request", "267047063437")
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("stdout = %q, want empty on usage error", stdout)
+		}
+		if !strings.Contains(stderr, "Usage: jitguard request") {
+			t.Fatalf("stderr = %q, want request usage", stderr)
+		}
+
+		code, stdout, stderr = runBinary(t, binary, nil)
+		if code != 2 {
+			t.Fatalf("bare exit code = %d, want 2; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Usage: jitguard") {
+			t.Fatalf("bare stderr = %q, want root usage", stderr)
+		}
+	})
+
 	t.Run("login denied against fake API", func(t *testing.T) {
 		var deviceCalls, tokenCalls int
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

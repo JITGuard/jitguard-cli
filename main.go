@@ -20,6 +20,16 @@ func main() {
 		Version: version,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
+		Stdin:   os.Stdin,
+		IsTTY:   isTerminal(os.Stdout),
 		Getenv:  os.Getenv,
 	}).Run(ctx, os.Args[1:]))
+}
+
+func isTerminal(file *os.File) bool {
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }

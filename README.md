@@ -59,6 +59,42 @@ jitguard login --endpoint https://dev.app.jitguard.com
 JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 ```
 
+## Request access
+
+Run `jitguard` in a terminal to open the request wizard
+(account → permission set → duration → reason). It lists only your eligible
+account/permission-set pairs from `GET /api/v1/cli/request-options`, locks
+completed steps with an Edit/back action (`esc`), asks for the reason on the
+final step, and submits with Enter. Supplying some positionals prefills the
+wizard at the remaining step; supplying all three submits without a TUI:
+
+```sh
+jitguard <account> <permission-set> <hours>
+jitguard request <account> <permission-set> <hours>   # unambiguous long form
+```
+
+- The account resolves by exact ID, then case-insensitive exact name, then a
+  unique name/ID prefix. Ambiguous matches list the candidate IDs.
+- The permission set resolves against your eligible pairs for that account
+  (exact ARN, case-insensitive exact name or unique prefix). Ineligible and
+  already-active pairs produce distinct errors.
+- Durations accept `2`, `2h`, `90m`, `1.5` (and compound/seconds forms) and
+  are normalised and checked against the pair's `maxDurationSeconds`.
+- `--reason` is optional in the shorthand and prefills the TUI reason step.
+- Reserved subcommand names take precedence over the positional shorthand;
+  use `jitguard request ...` for accounts named like commands.
+- Without a TTY, incomplete input prints usage and exits with code `2` instead
+  of opening a wizard.
+
+Submission sends one `Idempotency-Key` per logical request and reuses the same
+key and identical JSON body bytes when retrying timeouts, `503 publish_failed`,
+`409 idempotency_in_progress` (after `Retry-After`) and rate limits. Then the
+CLI briefly polls `GET /api/v1/cli/requests/{accessRequestId}`: `granted` exits
+`0`, `denied`/`rejected`/`failed`/`expired` print the outcome and exit `1`,
+and a still-pending request prints its id with guidance for `status` and
+`watch`, exiting with the pending code `3`. `--json` writes the same fields as
+one clean JSON document on stdout.
+
 ## Compatibility
 
 Every request sends `User-Agent: jitguard-cli/<version>` and
@@ -78,13 +114,14 @@ instruction and exits with code `4`.
 | `0` | Success |
 | `1` | Command failed (network error, denial, expiry, storage failure) |
 | `2` | Usage or configuration error |
-| `3` | Pending (reserved for asynchronous request commands) |
+| `3` | Pending (request submitted and still awaiting an approval/decision) |
 | `4` | Upgrade required (server returned HTTP 426) |
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
-Commands currently available: `login`, `version` and `help`. Request, status,
-approval and device-management commands ship in follow-up tickets on the same
-shared client, endpoint, output, exit-code and credential-store plumbing.
+Commands currently available: `login`, `request` (and the positional
+shorthand), `version` and `help`. Status, watch, history, extend/end, approval
+and device-management commands ship in follow-up tickets on the same shared
+client, endpoint, output, exit-code and credential-store plumbing.
 
 ## Releasing
 

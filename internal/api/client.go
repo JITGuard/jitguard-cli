@@ -256,6 +256,12 @@ type refreshTokenGrant struct {
 type requestOptions struct {
 	authenticated bool
 	retried       bool
+	headers       map[string]string
+}
+
+func (c *Client) doWithHeaders(ctx context.Context, method, path string, payload []byte, headers map[string]string, out any, opts requestOptions) error {
+	opts.headers = headers
+	return c.doPayload(ctx, method, path, payload, out, opts)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any, opts requestOptions) error {
@@ -283,6 +289,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	request, err := http.NewRequestWithContext(ctx, method, requestURL, bodyReader)
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
+	}
+	for name, value := range opts.headers {
+		request.Header.Set(name, value)
 	}
 	request.Header.Set("User-Agent", UserAgentPrefix+c.version)
 	request.Header.Set(HeaderCLIVersion, c.version)
@@ -405,14 +414,16 @@ func parseRetryAfter(value string) time.Duration {
 
 // Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
-	Type      string `json:"type"`
-	Title     string `json:"title"`
-	Status    int    `json:"status"`
-	Detail    string `json:"detail"`
-	Instance  string `json:"instance"`
-	RequestID string `json:"requestId"`
-	Error     string `json:"error"`
-	Message   string `json:"message"`
+	Type               string `json:"type"`
+	Title              string `json:"title"`
+	Status             int    `json:"status"`
+	Detail             string `json:"detail"`
+	Instance           string `json:"instance"`
+	RequestID          string `json:"requestId"`
+	Error              string `json:"error"`
+	Message            string `json:"message"`
+	Field              string `json:"field"`
+	MaxDurationSeconds int    `json:"maxDurationSeconds"`
 }
 
 // APIError is a non-2xx response other than HTTP 426.
