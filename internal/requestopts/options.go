@@ -55,12 +55,12 @@ func FromSummaries(items []api.RequestSummary) []api.RequestOption {
 		}
 		permissionSetName := item.PermissionSetName
 		if strings.TrimSpace(permissionSetName) == "" {
-			permissionSetName = item.PermissionSetARN
+			permissionSetName = item.PermissionSetArn
 		}
 		options = append(options, api.RequestOption{
 			AccountID:         item.AccountID,
 			AccountName:       accountName,
-			PermissionSetARN:  item.PermissionSetARN,
+			PermissionSetARN:  item.PermissionSetArn,
 			PermissionSetName: permissionSetName,
 		})
 	}

@@ -22,20 +22,18 @@ import (
 )
 
 const (
-	requestAccountID      = "267047063437"
-	requestAccountName    = "the_wilmotts"
-	requestPSARN          = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
-	requestPSName         = "JitGuard-Admin"
-	requestViewerPSARN    = "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer"
-	requestViewerPSName   = "JitGuard-Viewer"
-	requestAccessID       = "AR#01J8ZINTERACTION00000001"
-	requestMaxDuration    = 172800
-	requestListFailedCode = api.ErrorCode("list_failed")
-)
-
-var (
-	requestRequestedAt = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	requestUpdatedAt   = time.Date(2026, 12, 1, 10, 0, 5, 0, time.UTC)
+	requestAccountID          = "267047063437"
+	requestAccountName        = "the_wilmotts"
+	requestPSARN              = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
+	requestPSName             = "JitGuard-Admin"
+	requestViewerPSARN        = "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer"
+	requestViewerPSName       = "JitGuard-Viewer"
+	requestAccessID           = "AR#01J8ZINTERACTION00000001"
+	requestMaxDuration        = 172800
+	requestListFailedCode     = api.ErrorCode("list_failed")
+	requestRequestedAt        = "2026-12-01T10:00:00.000Z"
+	requestUpdatedAt          = "2026-12-01T10:00:05.000Z"
+	requestPromotionExpiresAt = "2026-12-01T12:00:05.000Z"
 )
 
 type createCall struct {
@@ -94,29 +92,30 @@ func requestDetail(id string, displayState api.RequestDisplayState) api.RequestD
 	}
 	var promotion *api.RequestPromotion
 	if displayState == api.DisplayStateGranted {
-		expires := requestUpdatedAt.Add(2 * time.Hour)
 		promotion = &api.RequestPromotion{
 			PromotionID: "promo-1",
 			Status:      api.RequestStatusActive,
 			StartedAt:   requestUpdatedAt,
-			ExpiresAt:   &expires,
+			ExpiresAt:   requestPromotionExpiresAt,
 		}
 	}
 	return api.RequestDetail{
 		RequestSummary: api.RequestSummary{
-			AccessRequestID:   id,
-			RequesterEmail:    "cli-user@test.com",
-			PromotedEmail:     "cli-user@test.com",
-			AccountID:         requestAccountID,
-			AccountName:       requestAccountName,
-			PermissionSetARN:  requestPSARN,
-			PermissionSetName: requestPSName,
-			RequestedAt:       requestRequestedAt,
-			DurationSeconds:   7200,
-			Reason:            "incident response",
-			State:             state,
-			DisplayState:      displayState,
-			Promotion:         promotion,
+			AccessRequestID: id,
+			RequesterEmail:  "cli-user@test.com",
+			PromotedEmail:   "cli-user@test.com",
+			AccountPermissionSet: api.AccountPermissionSet{
+				AccountID:         requestAccountID,
+				AccountName:       requestAccountName,
+				PermissionSetArn:  requestPSARN,
+				PermissionSetName: requestPSName,
+			},
+			RequestedAt:     requestRequestedAt,
+			DurationSeconds: 7200,
+			Reason:          "incident response",
+			State:           state,
+			DisplayState:    displayState,
+			Promotion:       promotion,
 		},
 		UpdatedAt: requestUpdatedAt,
 	}
@@ -124,18 +123,20 @@ func requestDetail(id string, displayState api.RequestDisplayState) api.RequestD
 
 func activeSummary(id string) api.RequestSummary {
 	return api.RequestSummary{
-		AccessRequestID:   id,
-		RequesterEmail:    "cli-user@test.com",
-		PromotedEmail:     "cli-user@test.com",
-		AccountID:         requestAccountID,
-		AccountName:       requestAccountName,
-		PermissionSetARN:  requestPSARN,
-		PermissionSetName: requestPSName,
-		RequestedAt:       requestRequestedAt,
-		DurationSeconds:   7200,
-		Reason:            "incident response",
-		State:             "approved",
-		DisplayState:      api.DisplayStateGranted,
+		AccessRequestID: id,
+		RequesterEmail:  "cli-user@test.com",
+		PromotedEmail:   "cli-user@test.com",
+		AccountPermissionSet: api.AccountPermissionSet{
+			AccountID:         requestAccountID,
+			AccountName:       requestAccountName,
+			PermissionSetArn:  requestPSARN,
+			PermissionSetName: requestPSName,
+		},
+		RequestedAt:     requestRequestedAt,
+		DurationSeconds: 7200,
+		Reason:          "incident response",
+		State:           "approved",
+		DisplayState:    api.DisplayStateGranted,
 		Promotion: &api.RequestPromotion{
 			PromotionID: "promo-active",
 			Status:      api.RequestStatusActive,
@@ -665,13 +666,6 @@ func TestRequestReservedSubcommandsTakePrecedenceOverShorthand(t *testing.T) {
 	})
 }
 
-func writeProblemWithHeaders(w http.ResponseWriter, status int, code api.ErrorCode, detail string, headers map[string]string) {
-	for key, value := range headers {
-		w.Header().Set(key, value)
-	}
-	writeProblem(w, status, code, detail)
-}
-
 func TestRequestIdempotencyReusesKeyAndBodyOn503(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(index int, w http.ResponseWriter, _ *http.Request, _ createCall) {
@@ -692,8 +686,8 @@ func TestRequestIdempotencyReusesKeyAndBodyOn503(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key != "cli-request-test-1" || creates[0].Key != creates[1].Key {
-		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic cli-request-test-1 reused", creates[0].Key, creates[1].Key)
+	if creates[0].Key != "test-idempotency-key-1" || creates[0].Key != creates[1].Key {
+		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic test-idempotency-key-1 reused", creates[0].Key, creates[1].Key)
 	}
 	if !bytes.Equal(creates[0].Body, creates[1].Body) {
 		t.Fatalf("body bytes changed on retry: %q vs %q", creates[0].Body, creates[1].Body)
@@ -734,7 +728,7 @@ func TestRequestIdempotencyReusesKeyAndBodyOnTimeout(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key != "cli-request-test-1" || creates[0].Key != creates[1].Key {
+	if creates[0].Key != "test-idempotency-key-1" || creates[0].Key != creates[1].Key {
 		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic key reused", creates[0].Key, creates[1].Key)
 	}
 	if !bytes.Equal(creates[0].Body, creates[1].Body) {
@@ -806,7 +800,7 @@ func TestRequestFreshIdempotencyKeyForNewRequest(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key != "cli-request-test-1" || creates[1].Key != "cli-request-test-2" {
+	if creates[0].Key != "test-idempotency-key-1" || creates[1].Key != "test-idempotency-key-2" {
 		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic fresh keys", creates[0].Key, creates[1].Key)
 	}
 }
@@ -814,9 +808,7 @@ func TestRequestFreshIdempotencyKeyForNewRequest(t *testing.T) {
 func TestRequestIdempotencyKeyGeneratorFailureStopsBeforeSubmit(t *testing.T) {
 	fixture := newRequestAPI()
 	h := newRequestHarness(t, fixture)
-	h.deps.GenerateIdempotencyKey = func() (string, error) {
-		return "", errors.New("entropy unavailable")
-	}
+	h.keys.fail(errors.New("entropy unavailable"))
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
@@ -826,7 +818,7 @@ func TestRequestIdempotencyKeyGeneratorFailureStopsBeforeSubmit(t *testing.T) {
 		t.Fatalf("POST called despite key generation failure: %d calls", len(creates))
 	}
 	stderr := h.stderr.String()
-	if !strings.Contains(stderr, "generate idempotency key") || !strings.Contains(stderr, "entropy unavailable") {
+	if !strings.Contains(stderr, "entropy unavailable") {
 		t.Fatalf("stderr = %q, want key generation failure", stderr)
 	}
 }
@@ -835,7 +827,7 @@ func TestRequestDefaultIdempotencyKeyFormat(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.GenerateIdempotencyKey = nil
+	h.deps.NewIdempotencyKey = nil
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
@@ -844,8 +836,8 @@ func TestRequestDefaultIdempotencyKeyFormat(t *testing.T) {
 	if len(creates) != 1 {
 		t.Fatalf("create calls = %d, want 1", len(creates))
 	}
-	if !strings.HasPrefix(creates[0].Key, "cli-request-") || len(creates[0].Key) != len("cli-request-")+32 {
-		t.Fatalf("Idempotency-Key = %q, want cli-request- prefix plus 32 hex characters", creates[0].Key)
+	if !strings.HasPrefix(creates[0].Key, "jitguard-") || len(creates[0].Key) != len("jitguard-")+32 {
+		t.Fatalf("Idempotency-Key = %q, want jitguard- prefix plus 32 hex characters", creates[0].Key)
 	}
 }
 
@@ -1392,7 +1384,7 @@ func TestRequestBareInTTYOpensWizardAndSubmits(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	h.env["JITGUARD_ENDPOINT"] = h.server.URL
 	wizard := &scriptedWizard{keys: keySequence(
 		enterKey, enterKey,
@@ -1428,7 +1420,7 @@ func TestRequestBareInvocationAcceptsReasonAndEndpointFlags(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(
 		enterKey, enterKey,
 		textKeys("2h"), enterKey,
@@ -1458,7 +1450,7 @@ func TestRequestBareInvocationAcceptsReasonAndEndpointFlags(t *testing.T) {
 func TestRequestBareJSONFlagRefusesInteractiveWizard(t *testing.T) {
 	fixture := newRequestAPI()
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(enterKey)}
 	h.deps.RunWizard = wizard.run
 
@@ -1479,7 +1471,7 @@ func TestRequestPartialAccountStartsWizardAtPermissionSet(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(
 		enterKey,
 		textKeys("2h"), enterKey,
@@ -1507,7 +1499,7 @@ func TestRequestPartialAccountAndPermissionSetStartWizardAtDuration(t *testing.T
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(
 		textKeys("90m"), enterKey,
 		textKeys("maintenance"), enterKey,
@@ -1531,7 +1523,7 @@ func TestRequestReasonFlagPrefillsWizard(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(
 		enterKey,
 		textKeys("2h"), enterKey,
@@ -1555,7 +1547,7 @@ func TestRequestCompletePositionalsSkipWizardInTTY(t *testing.T) {
 	fixture := newRequestAPI()
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(enterKey)}
 	h.deps.RunWizard = wizard.run
 	code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -1570,7 +1562,7 @@ func TestRequestCompletePositionalsSkipWizardInTTY(t *testing.T) {
 func TestRequestCancelledWizardExitsWithInterruptedCode(t *testing.T) {
 	fixture := newRequestAPI()
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: []tea.Msg{tea.KeyMsg{Type: tea.KeyCtrlC}}}
 	h.deps.RunWizard = wizard.run
 	code := h.run("request", requestAccountName, "--endpoint", h.server.URL)
@@ -1587,7 +1579,7 @@ func TestRequestEmptyOptionsFailsWithoutWizard(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.options = []api.RequestOption{}
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(enterKey)}
 	h.deps.RunWizard = wizard.run
 	code := h.run("--endpoint", h.server.URL)
@@ -1605,7 +1597,7 @@ func TestRequestEmptyOptionsFailsWithoutWizard(t *testing.T) {
 func TestRequestJSONModeRefusesWizard(t *testing.T) {
 	fixture := newRequestAPI()
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(enterKey)}
 	h.deps.RunWizard = wizard.run
 	code := h.run("request", requestAccountName, "--json", "--endpoint", h.server.URL)
@@ -1843,7 +1835,7 @@ func TestRequestActiveListFailureDuringAccountResolutionIsDistinctError(t *testi
 func TestRequestPrefilledUnknownAccountFailsBeforeWizard(t *testing.T) {
 	fixture := newRequestAPI()
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	wizard := &scriptedWizard{keys: keySequence(enterKey)}
 	h.deps.RunWizard = wizard.run
 	code := h.run("request", "missing", "--endpoint", h.server.URL)
@@ -1867,7 +1859,7 @@ func TestRequestWizardRespectsEligibilityFilteringAndEdits(t *testing.T) {
 	fixture.options = []api.RequestOption{defaultRequestOption(), viewer}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
-	h.deps.IsTTY = true
+	h.deps.IsTTY = func(io.Reader) bool { return true }
 	// Both positionals are supplied, so the wizard starts at duration and edits back.
 	keys := keySequence(
 		escKey, escKey,

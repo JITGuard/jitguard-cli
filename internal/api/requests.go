@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // RequestOption is one eligible account/permission-set pair returned by GET /request-options.
@@ -42,44 +41,41 @@ type CreateRequestResponse struct {
 
 // RequestPromotion is the realized Promotion attached to an Access request.
 type RequestPromotion struct {
-	PromotionID     string     `json:"promotionId"`
-	Status          string     `json:"status"`
-	StartedAt       time.Time  `json:"startedAt"`
-	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
-	EndedAt         *time.Time `json:"endedAt,omitempty"`
-	EndReason       string     `json:"endReason,omitempty"`
-	DemotionPending *bool      `json:"demotionPending,omitempty"`
+	PromotionID     string `json:"promotionId"`
+	Status          string `json:"status"`
+	StartedAt       string `json:"startedAt"`
+	ExpiresAt       string `json:"expiresAt,omitempty"`
+	EndedAt         string `json:"endedAt,omitempty"`
+	EndReason       string `json:"endReason,omitempty"`
+	DemotionPending *bool  `json:"demotionPending,omitempty"`
 }
 
 // RequestSummary is one Access request row from GET /requests.
 type RequestSummary struct {
-	AccessRequestID   string              `json:"accessRequestId"`
-	RequesterEmail    string              `json:"requesterEmail"`
-	PromotedEmail     string              `json:"promotedEmail"`
-	AccountID         string              `json:"accountId"`
-	AccountName       string              `json:"accountName"`
-	PermissionSetARN  string              `json:"permissionSetArn"`
-	PermissionSetName string              `json:"permissionSetName"`
-	RequestedAt       time.Time           `json:"requestedAt"`
-	DurationSeconds   int                 `json:"durationSeconds"`
-	Reason            string              `json:"reason"`
-	State             string              `json:"state"`
-	Outcome           string              `json:"outcome,omitempty"`
-	ReasonCode        string              `json:"reasonCode,omitempty"`
-	DisplayState      RequestDisplayState `json:"displayState"`
-	Promotion         *RequestPromotion   `json:"promotion"`
+	AccessRequestID string `json:"accessRequestId"`
+	RequesterEmail  string `json:"requesterEmail"`
+	PromotedEmail   string `json:"promotedEmail"`
+	AccountPermissionSet
+	RequestedAt     string              `json:"requestedAt"`
+	DurationSeconds int                 `json:"durationSeconds"`
+	Reason          string              `json:"reason"`
+	State           string              `json:"state"`
+	Outcome         string              `json:"outcome,omitempty"`
+	ReasonCode      string              `json:"reasonCode,omitempty"`
+	DisplayState    RequestDisplayState `json:"displayState"`
+	Promotion       *RequestPromotion   `json:"promotion"`
 }
 
 // RequestDetail is the lifecycle detail returned by GET /requests/{accessRequestId}.
 type RequestDetail struct {
 	RequestSummary
-	RequesterDisplayName string     `json:"requesterDisplayName,omitempty"`
-	Cause                string     `json:"cause,omitempty"`
-	RuleID               string     `json:"ruleId,omitempty"`
-	ApprovalID           string     `json:"approvalId,omitempty"`
-	PromotionID          string     `json:"promotionId,omitempty"`
-	UpdatedAt            time.Time  `json:"updatedAt"`
-	ResolvedAt           *time.Time `json:"resolvedAt,omitempty"`
+	RequesterDisplayName string `json:"requesterDisplayName,omitempty"`
+	Cause                string `json:"cause,omitempty"`
+	RuleID               string `json:"ruleId,omitempty"`
+	ApprovalID           string `json:"approvalId,omitempty"`
+	PromotionID          string `json:"promotionId,omitempty"`
+	UpdatedAt            string `json:"updatedAt"`
+	ResolvedAt           string `json:"resolvedAt,omitempty"`
 }
 
 // RequestsPage is one page from GET /requests.
@@ -110,8 +106,8 @@ func (c *Client) SubmitRequest(ctx context.Context, key string, payload []byte) 
 	}
 	var response CreateRequestResponse
 	if err := c.doPayload(ctx, http.MethodPost, "/requests", payload, &response, requestOptions{
-		authenticated: true,
-		headers:       map[string]string{"Idempotency-Key": key},
+		authenticated:  true,
+		idempotencyKey: key,
 	}); err != nil {
 		return nil, err
 	}

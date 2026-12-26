@@ -41,7 +41,34 @@ var ErrNotLoggedIn = errors.New("not logged in; run `jitguard login` first")
 // ErrSessionExpired is returned when the stored CLI session can no longer be refreshed.
 var ErrSessionExpired = errors.New("your JITGuard session has expired or was revoked; run `jitguard login` again")
 
-// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401.
+// ErrorCode is the stable machine error code from an RFC 7807 problem body.
+type ErrorCode string
+
+const (
+	ErrorCodeInvalidGrant          ErrorCode = "invalid_grant"
+	ErrorCodeInvalidRequest        ErrorCode = "invalid_request"
+	ErrorCodeAccessDenied          ErrorCode = "access_denied"
+	ErrorCodeAuthorizationPending  ErrorCode = "authorization_pending"
+	ErrorCodeSlowDown              ErrorCode = "slow_down"
+	ErrorCodeExpiredToken          ErrorCode = "expired_token"
+	ErrorCodeCLIVersionUnsupported ErrorCode = "cli_version_unsupported"
+	ErrorCodePublishFailed         ErrorCode = "publish_failed"
+	ErrorCodePromotionNotFound     ErrorCode = "promotion_not_found"
+	ErrorCodeNotOwner              ErrorCode = "not_owner"
+	ErrorCodePromotionNotActive    ErrorCode = "promotion_not_active"
+	ErrorCodeDurationExceeded      ErrorCode = "duration_exceeded"
+	ErrorCodeIdempotencyConflict   ErrorCode = "idempotency_conflict"
+	ErrorCodeIdempotencyInProgress ErrorCode = "idempotency_in_progress"
+	ErrorCodeApprovalNotFound      ErrorCode = "approval_not_found"
+	ErrorCodeNotApprover           ErrorCode = "not_approver"
+	ErrorCodeApprovalNotPending    ErrorCode = "approval_not_pending"
+	ErrorCodeRateLimited           ErrorCode = "rate_limited"
+	ErrorCodeNotFound              ErrorCode = "not_found"
+	ErrorCodePairNotEligible       ErrorCode = "pair_not_eligible"
+	ErrorCodePairAlreadyActive     ErrorCode = "pair_already_active"
+)
+
+// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401 or 403.
 type TokenSource interface {
 	AccessToken(ctx context.Context) (string, error)
 	Refresh(ctx context.Context) error
@@ -139,7 +166,7 @@ func (c *Client) SetTokenSource(source TokenSource) {
 	c.tokens = source
 }
 
-// Do sends an authenticated request, refreshes once on 401, and decodes JSON into out.
+// Do sends an authenticated request, refreshes once on 401 or 403, and decodes JSON into out.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
 	if c.tokens == nil {
 		return ErrNotLoggedIn
@@ -254,9 +281,9 @@ type refreshTokenGrant struct {
 }
 
 type requestOptions struct {
-	authenticated bool
-	retried       bool
-	headers       map[string]string
+	authenticated  bool
+	retried        bool
+	idempotencyKey string
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any, opts requestOptions) error {
@@ -285,9 +312,6 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
-	for name, value := range opts.headers {
-		request.Header.Set(name, value)
-	}
 	request.Header.Set("User-Agent", UserAgentPrefix+c.version)
 	request.Header.Set(HeaderCLIVersion, c.version)
 	request.Header.Set("Accept", "application/json")
@@ -303,6 +327,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 			return err
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if opts.idempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", opts.idempotencyKey)
 	}
 
 	response, err := c.http.Do(request)
@@ -333,7 +360,11 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 		}
 	}
 
-	if response.StatusCode == http.StatusUnauthorized && opts.authenticated && !opts.retried && c.tokens != nil {
+	authRejected := response.StatusCode == http.StatusUnauthorized
+	if response.StatusCode == http.StatusForbidden {
+		authRejected = !isDomainForbiddenErrorCode(parseProblem(responseBody).Error)
+	}
+	if authRejected && opts.authenticated && !opts.retried && c.tokens != nil {
 		if err := c.tokens.Refresh(ctx); err != nil {
 			return sessionEndingError(err)
 		}
@@ -342,11 +373,15 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	}
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &APIError{
+		apiErr := &APIError{
 			StatusCode: response.StatusCode,
 			Problem:    parseProblem(responseBody),
 			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
 		}
+		if response.StatusCode == http.StatusUnauthorized && opts.authenticated {
+			return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
+		}
+		return apiErr
 	}
 
 	if out != nil {
@@ -360,9 +395,18 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-func isSessionEndingErrorCode(code ErrorCode) bool {
+func isSessionEndingRefreshCode(code ErrorCode) bool {
 	switch code {
-	case ErrorCodeInvalidGrant, ErrorCodeInvalidRequest, ErrorCodeAccessDenied:
+	case ErrorCodeInvalidGrant, ErrorCodeExpiredToken, ErrorCodeAccessDenied:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDomainForbiddenErrorCode(code ErrorCode) bool {
+	switch code {
+	case ErrorCodeNotOwner, ErrorCodeNotApprover:
 		return true
 	default:
 		return false
@@ -374,7 +418,7 @@ func sessionEndingError(err error) error {
 		return err
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isSessionEndingRefreshCode(apiErr.ErrorCode()) {
 		return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
 	}
 	return err
@@ -409,16 +453,17 @@ func parseRetryAfter(value string) time.Duration {
 
 // Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
-	Type               string    `json:"type"`
-	Title              string    `json:"title"`
-	Status             int       `json:"status"`
-	Detail             string    `json:"detail"`
-	Instance           string    `json:"instance"`
-	RequestID          string    `json:"requestId"`
-	Error              ErrorCode `json:"error"`
-	Message            string    `json:"message"`
-	Field              string    `json:"field"`
-	MaxDurationSeconds int       `json:"maxDurationSeconds"`
+	Type                    string    `json:"type"`
+	Title                   string    `json:"title"`
+	Status                  int       `json:"status"`
+	Detail                  string    `json:"detail"`
+	Instance                string    `json:"instance"`
+	RequestID               string    `json:"requestId"`
+	Error                   ErrorCode `json:"error"`
+	Message                 string    `json:"message"`
+	Field                   string    `json:"field"`
+	MaxDurationSeconds      int       `json:"maxDurationSeconds"`
+	MaxExtraDurationSeconds int       `json:"maxExtraDurationSeconds"`
 }
 
 // APIError is a non-2xx response other than HTTP 426.

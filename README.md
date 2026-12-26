@@ -80,7 +80,8 @@ jitguard request <account> <permission-set> <hours>   # unambiguous long form
   already-active pairs produce distinct errors.
 - Durations accept `2`, `2h`, `90m`, `1.5` (and compound/seconds forms) and
   are normalised and checked against the pair's `maxDurationSeconds`.
-- `--reason` is optional in the shorthand and prefills the TUI reason step.
+- `--reason` is optional in the shorthand and prefills the TUI reason step,
+  including for a bare `jitguard --reason ...` invocation.
 - Reserved subcommand names take precedence over the positional shorthand;
   use `jitguard request ...` for accounts named like commands.
 - Without a TTY, incomplete input prints usage and exits with code `2` instead
@@ -98,6 +99,80 @@ cannot be observed after acceptance also falls back to that pending outcome, so
 the caller always receives the id and never retries a duplicate submission.
 `--json` writes the same fields as one clean JSON document on stdout.
 
+## Extend, end and approve
+
+Act on your own active Promotions and decide approval requests:
+
+```sh
+# Extend an active Promotion by an additional duration (2, 1.5, 2h, 90m, 1h30m)
+jitguard extend <promotionId> 2h
+jitguard extend 2h                  # pick one of your active Promotions interactively
+
+# End an active Promotion early
+jitguard end <promotionId>
+jitguard end                        # pick interactively
+
+# Review pending approval requests where you are an approver
+jitguard approvals
+jitguard approve <approvalId>
+jitguard deny <approvalId>
+```
+
+When no `promotionId` is given (or `extend` is missing its duration), the
+command prompts on the terminal; without a TTY, pass the arguments explicitly
+or the command prints usage and exits `2`. `extend` accepts the additional
+duration as hours (`2`, `1.5`) or with a unit (`2h`, `90m`, `45s`, `1h30m`).
+Every action prints the accepted result and what happens next: the engine
+applies extensions, endings and approval decisions asynchronously, so confirm
+the outcome in Slack or the console (or run `jitguard approvals` to review
+remaining pending approvals).
+
+Mutating actions send a fresh `Idempotency-Key` per logical submission and
+retry transport failures (including timeouts), any `503` and
+`409 idempotency_in_progress`, up to four attempts, with the same key and
+identical body bytes, honouring `Retry-After` when present. Engine refusals
+(`not_owner`, `promotion_not_found`, `promotion_not_active`, `duration_exceeded`,
+`approval_not_found`, `not_approver`, `approval_not_pending`,
+`idempotency_conflict`) and other API failures are printed to stderr with a
+non-zero exit code. `--json` writes one machine-readable JSON object to stdout
+for each command (approvals use an `approvals` array with the pending requests).
+
+## Sign out and manage devices
+
+List your own enrolled CLI sessions and revoke a device you no longer use:
+
+```sh
+jitguard devices
+jitguard devices --json
+jitguard devices revoke <session-id>
+```
+
+`jitguard devices` shows each session's device label, platform, CLI version,
+created and last-used times, status and whether it is the current session.
+`--json` returns the same fields as `{"sessions": [...]}` with the API field
+names. `jitguard devices revoke <session-id>` revokes one of your own sessions;
+revoking the current session also clears the credentials stored on this device.
+Unknown or unauthorised session ids fail clearly with a non-zero exit code.
+
+Sign out of the current session and clear local credentials:
+
+```sh
+jitguard logout
+```
+
+`jitguard logout` revokes the current CLI session on the server and clears local
+credentials. It is graceful when no session is stored or the stored session is
+already expired or revoked. If the server is unreachable or errors, local
+credentials are still cleared and the CLI warns on stderr that server-side
+revocation could not be confirmed, telling you to revoke the device from Slack
+(`/jit devices`) or the JITGuard console.
+
+Authenticated commands (`devices`, `devices revoke`) print a clear re-login
+instruction and exit non-zero when there is no stored session, or when the
+stored session has expired or been revoked and cannot be refreshed. Access
+tokens are refreshed automatically on an authentication rejection (HTTP 401 or
+403) and the request is retried once.
+
 ## Compatibility
 
 Every request sends `User-Agent: jitguard-cli/<version>` and
@@ -109,8 +184,11 @@ instruction and exits with code `4`.
 
 ## Scripting
 
-`--json` writes machine-readable JSON to stdout (newline-delimited events for
-`login`), keeping warnings and errors on stderr so stdout stays clean.
+`--json` writes machine-readable JSON to stdout, keeping warnings and errors on
+stderr so stdout stays clean. `login` and `logout` emit newline-delimited
+events (`logged_in`, `logged_out`), `devices` writes `{"sessions": [...]}` and
+`devices revoke` emits a `session_revoked` event; request commands write one
+outcome object.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -122,9 +200,10 @@ instruction and exits with code `4`.
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
 Commands currently available: `login`, `request` (and the positional
-shorthand), `version` and `help`. Status, watch, history, extend/end, approval
-and device-management commands ship in follow-up tickets on the same shared
-client, endpoint, output, exit-code and credential-store plumbing.
+shorthand), `logout`, `devices`, `extend`, `end`, `approvals`, `approve`,
+`deny`, `version` and `help`. Status, watch, history and remaining commands
+ship in follow-up tickets on the same shared client, endpoint, output,
+exit-code and credential-store plumbing.
 
 ## Releasing
 

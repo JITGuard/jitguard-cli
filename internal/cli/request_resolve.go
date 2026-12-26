@@ -16,19 +16,13 @@ var (
 	errPermissionSetNotFound = errors.New("permission set not found")
 )
 
-// requestIdentity bundles the account and permission-set identity shown for one request.
-type requestIdentity struct {
-	AccountID         string
-	AccountName       string
-	PermissionSetARN  string
-	PermissionSetName string
-}
+type requestIdentity = api.AccountPermissionSet
 
 func identityFromOption(option api.RequestOption) requestIdentity {
 	return requestIdentity{
 		AccountID:         option.AccountID,
 		AccountName:       option.AccountName,
-		PermissionSetARN:  option.PermissionSetARN,
+		PermissionSetArn:  option.PermissionSetARN,
 		PermissionSetName: option.PermissionSetName,
 	}
 }
@@ -37,23 +31,18 @@ func identityFromDetail(detail *api.RequestDetail) requestIdentity {
 	if detail == nil {
 		return requestIdentity{}
 	}
-	return requestIdentity{
-		AccountID:         detail.AccountID,
-		AccountName:       detail.AccountName,
-		PermissionSetARN:  detail.PermissionSetARN,
-		PermissionSetName: detail.PermissionSetName,
-	}
+	return detail.AccountPermissionSet
 }
 
-func (identity requestIdentity) withFallback(fallback requestIdentity) requestIdentity {
+func identityWithFallback(identity, fallback requestIdentity) requestIdentity {
 	if identity.AccountID == "" {
 		identity.AccountID = fallback.AccountID
 	}
 	if identity.AccountName == "" {
 		identity.AccountName = fallback.AccountName
 	}
-	if identity.PermissionSetARN == "" {
-		identity.PermissionSetARN = fallback.PermissionSetARN
+	if identity.PermissionSetArn == "" {
+		identity.PermissionSetArn = fallback.PermissionSetArn
 	}
 	if identity.PermissionSetName == "" {
 		identity.PermissionSetName = fallback.PermissionSetName
@@ -105,7 +94,7 @@ type alreadyActiveError struct {
 func (e *alreadyActiveError) Error() string {
 	label := e.Identity.PermissionSetName
 	if label == "" {
-		label = e.Identity.PermissionSetARN
+		label = e.Identity.PermissionSetArn
 	}
 	return fmt.Sprintf("account %q (%s) and permission set %q are already active; end the active promotion before requesting again",
 		e.Identity.AccountName, e.Identity.AccountID, label)

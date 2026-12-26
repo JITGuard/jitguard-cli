@@ -36,14 +36,14 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
-	// IsTTY reports whether stdout is an interactive terminal (enables the request wizard).
-	IsTTY bool
-	// Stdin is the interactive input stream for the request wizard (defaults to os.Stdin).
+	// Stdin supplies interactive input for prompts and the request wizard.
 	Stdin io.Reader
+	// IsTTY reports whether interactive prompting is possible.
+	IsTTY func(io.Reader) bool
+	// NewIdempotencyKey mints one fresh key per logical mutating action.
+	NewIdempotencyKey func() (string, error)
 	// RunWizard overrides the interactive request wizard (tests).
 	RunWizard WizardRunFunc
-	// GenerateIdempotencyKey returns a fresh Idempotency-Key for request submission (defaults to crypto/rand).
-	GenerateIdempotencyKey func() (string, error)
 }
 
 func (d Deps) withDefaults() Deps {
@@ -79,11 +79,14 @@ func (d Deps) withDefaults() Deps {
 	if d.Stdin == nil {
 		d.Stdin = os.Stdin
 	}
+	if d.IsTTY == nil {
+		d.IsTTY = isTerminal
+	}
+	if d.NewIdempotencyKey == nil {
+		d.NewIdempotencyKey = generateIdempotencyKey
+	}
 	if d.RunWizard == nil {
 		d.RunWizard = defaultWizardRunner(d)
-	}
-	if d.GenerateIdempotencyKey == nil {
-		d.GenerateIdempotencyKey = randomIdempotencyKey
 	}
 	return d
 }
@@ -124,6 +127,13 @@ func New(deps Deps) *App {
 	}
 	app.register(loginCommand())
 	app.register(requestCommand())
+	app.register(logoutCommand())
+	app.register(devicesCommand())
+	app.register(extendCommand())
+	app.register(endCommand())
+	app.register(approvalsCommand())
+	app.register(approveCommand())
+	app.register(denyCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -190,7 +200,7 @@ func (inv *Invocation) NewClient() (*api.Client, error) {
 	return client, nil
 }
 
-// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401.
+// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401 or 403.
 func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, error) {
 	client, err := inv.NewClient()
 	if err != nil {
@@ -208,6 +218,14 @@ func (a *App) OpenStore(out *Output) (credstore.Store, error) {
 	return a.deps.OpenStore(func(message string) {
 		out.Warnf("%s", message)
 	})
+}
+
+func (a *App) stdoutIsTTY() bool {
+	reader, ok := a.deps.Stdout.(io.Reader)
+	if !ok {
+		return false
+	}
+	return a.deps.IsTTY(reader)
 }
 
 // Run parses args and executes the selected command, returning an exit code.
@@ -240,7 +258,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.printRootUsage(a.deps.Stdout)
 		return exitcode.OK
 	}
-	if a.deps.IsTTY && !globals.JSON {
+	if a.stdoutIsTTY() && !globals.JSON {
 		return a.executeCommand(ctx, a.commands["request"], parsedInvocation{
 			globals:   globals,
 			reason:    reason,

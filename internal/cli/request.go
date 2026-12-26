@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	cryptorand "crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,7 +25,6 @@ const (
 	maxObserveAttempts       = 4
 	observeInterval          = 500 * time.Millisecond
 	observeWaitSeconds       = 1
-	idempotencyKeyPrefix     = "cli-request-"
 )
 
 // WizardRunFunc runs the interactive request wizard; tests inject a deterministic driver.
@@ -113,7 +110,7 @@ func runRequest(ctx context.Context, inv *Invocation) error {
 		return &UsageError{Message: "request accepts at most three positional arguments: <account> <permission-set> <hours>"}
 	}
 	if len(args) < 3 {
-		if !inv.App.deps.IsTTY || inv.Output.IsJSON() {
+		if !inv.App.stdoutIsTTY() || inv.Output.IsJSON() {
 			return &UsageError{Message: "incomplete request: specify <account> <permission-set> <hours>, or run in a terminal to use the wizard"}
 		}
 	}
@@ -216,14 +213,6 @@ func findRequestOption(options []api.RequestOption, accountID, permissionSetARN 
 	return api.RequestOption{}, false
 }
 
-func randomIdempotencyKey() (string, error) {
-	random := make([]byte, 16)
-	if _, err := cryptorand.Read(random); err != nil {
-		return "", err
-	}
-	return idempotencyKeyPrefix + hex.EncodeToString(random), nil
-}
-
 func submitRequest(ctx context.Context, inv *Invocation, client *api.Client, option api.RequestOption, input api.CreateRequestInput) error {
 	input.Reason = strings.TrimSpace(input.Reason)
 	if len([]rune(input.Reason)) > 500 {
@@ -233,9 +222,9 @@ func submitRequest(ctx context.Context, inv *Invocation, client *api.Client, opt
 	if err != nil {
 		return fmt.Errorf("encode request body: %w", err)
 	}
-	idempotencyKey, err := inv.App.deps.GenerateIdempotencyKey()
+	idempotencyKey, err := inv.App.deps.NewIdempotencyKey()
 	if err != nil {
-		return fmt.Errorf("generate idempotency key: %w", err)
+		return err
 	}
 	accepted, err := submitAcceptedRequest(ctx, inv, client, option, payload, idempotencyKey)
 	if err != nil {
@@ -425,7 +414,7 @@ type RequestOutcome struct {
 }
 
 func buildRequestOutcome(option api.RequestOption, input api.CreateRequestInput, accepted api.CreateRequestResponse, detail *api.RequestDetail) RequestOutcome {
-	identity := identityFromDetail(detail).withFallback(identityFromOption(option))
+	identity := identityWithFallback(identityFromDetail(detail), identityFromOption(option))
 	displayState := requestDisplayState(detail)
 	if displayState == "" {
 		displayState = api.DisplayStateChecking
@@ -470,7 +459,7 @@ func buildRequestOutcome(option api.RequestOption, input api.CreateRequestInput,
 		Pending:           pending,
 		AccountID:         identity.AccountID,
 		AccountName:       identity.AccountName,
-		PermissionSetARN:  identity.PermissionSetARN,
+		PermissionSetARN:  identity.PermissionSetArn,
 		PermissionSetName: identity.PermissionSetName,
 		DurationSeconds:   durationSeconds,
 		Reason:            reason,
@@ -506,8 +495,8 @@ func renderRequestOutcome(inv *Invocation, option api.RequestOption, input api.C
 		inv.Output.Human("Account: %s (%s)\n", outcome.AccountName, outcome.AccountID)
 		inv.Output.Human("Permission set: %s\n", outcome.PermissionSetName)
 		if outcome.Promotion != nil {
-			if outcome.Promotion.ExpiresAt != nil {
-				inv.Output.Human("Promotion %s is %s; expires %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status, outcome.Promotion.ExpiresAt.UTC().Format(time.RFC3339))
+			if strings.TrimSpace(outcome.Promotion.ExpiresAt) != "" {
+				inv.Output.Human("Promotion %s is %s; expires %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status, outcome.Promotion.ExpiresAt)
 			} else {
 				inv.Output.Human("Promotion %s is %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status)
 			}

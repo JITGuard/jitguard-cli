@@ -15,9 +15,9 @@ import (
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 )
 
-var (
-	requestTestRequestedAt = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	requestTestUpdatedAt   = time.Date(2026, 12, 1, 10, 0, 1, 0, time.UTC)
+const (
+	requestTestRequestedAt = "2026-12-01T10:00:00.000Z"
+	requestTestUpdatedAt   = "2026-12-01T10:00:01.000Z"
 )
 
 func credentialsFor(endpoint, access, refresh string) credstore.Credentials {
@@ -176,19 +176,21 @@ func TestGetRequestEscapesAccessRequestIDAndSendsWaitSeconds(t *testing.T) {
 		gotWait = r.URL.Query().Get("waitSeconds")
 		writeJSON(t, w, http.StatusOK, api.RequestDetail{
 			RequestSummary: api.RequestSummary{
-				AccessRequestID:   id,
-				RequesterEmail:    "cli-user@test.com",
-				PromotedEmail:     "cli-user@test.com",
-				AccountID:         "267047063437",
-				AccountName:       "the_wilmotts",
-				PermissionSetARN:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
-				PermissionSetName: "JitGuard-Admin",
-				RequestedAt:       requestTestRequestedAt,
-				DurationSeconds:   7200,
-				Reason:            "incident response",
-				State:             "pending_approval",
-				DisplayState:      api.DisplayStatePendingApproval,
-				Promotion:         nil,
+				AccessRequestID: id,
+				RequesterEmail:  "cli-user@test.com",
+				PromotedEmail:   "cli-user@test.com",
+				AccountPermissionSet: api.AccountPermissionSet{
+					AccountID:         "267047063437",
+					AccountName:       "the_wilmotts",
+					PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
+					PermissionSetName: "JitGuard-Admin",
+				},
+				RequestedAt:     requestTestRequestedAt,
+				DurationSeconds: 7200,
+				Reason:          "incident response",
+				State:           "pending_approval",
+				DisplayState:    api.DisplayStatePendingApproval,
+				Promotion:       nil,
 			},
 			UpdatedAt: requestTestUpdatedAt,
 		}, nil)

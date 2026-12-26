@@ -37,24 +37,3 @@ const RequestStatusActive = "active"
 
 // RequestOutcomeApproved is the Access request outcome for a granted request.
 const RequestOutcomeApproved = "approved"
-
-// ErrorCode is a stable machine-readable problem error code.
-type ErrorCode string
-
-const (
-	ErrorCodeInvalidGrant          ErrorCode = "invalid_grant"
-	ErrorCodeInvalidRequest        ErrorCode = "invalid_request"
-	ErrorCodeAccessDenied          ErrorCode = "access_denied"
-	ErrorCodeAuthorizationPending  ErrorCode = "authorization_pending"
-	ErrorCodeSlowDown              ErrorCode = "slow_down"
-	ErrorCodeExpiredToken          ErrorCode = "expired_token"
-	ErrorCodeRateLimited           ErrorCode = "rate_limited"
-	ErrorCodeNotFound              ErrorCode = "not_found"
-	ErrorCodeIdempotencyConflict   ErrorCode = "idempotency_conflict"
-	ErrorCodeIdempotencyInProgress ErrorCode = "idempotency_in_progress"
-	ErrorCodePublishFailed         ErrorCode = "publish_failed"
-	ErrorCodeDurationExceeded      ErrorCode = "duration_exceeded"
-	ErrorCodePairNotEligible       ErrorCode = "pair_not_eligible"
-	ErrorCodePairAlreadyActive     ErrorCode = "pair_already_active"
-	ErrorCodeCLIVersionUnsupported ErrorCode = "cli_version_unsupported"
-)
