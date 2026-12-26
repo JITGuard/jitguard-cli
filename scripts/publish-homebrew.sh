@@ -2,16 +2,20 @@
 # Publish the rendered Homebrew formula to the JITGuard/homebrew-tap repository.
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/release-common.sh
+source "${script_dir}/release-common.sh"
+
 fail() {
   printf 'publish-homebrew.sh: error: %s\n' "$*" >&2
   exit 1
 }
 
-version="${1:-}"
+version="$(release_normalize_version "${1:-}")"
 formula_file="${2:-}"
 [ -n "$version" ] && [ -n "$formula_file" ] ||
   fail "usage: publish-homebrew.sh <version> <formula-file>"
-version="${version#v}"
+release_validate_version "$version" || fail "invalid release version '${version}'"
 
 case "$version" in
   *-*)
@@ -53,9 +57,23 @@ EOF
   export GIT_TERMINAL_PROMPT=0
 fi
 
+redact_token() {
+  local text="$1"
+  if [ -n "$token" ]; then
+    text="${text//"$token"/[redacted]}"
+  fi
+  printf '%s' "$text"
+}
+
 tap_dir="$tmp_dir/tap"
-git clone --quiet "$repo_url" "$tap_dir" >/dev/null 2>&1 ||
+clone_stderr="$tmp_dir/clone.stderr"
+if ! git clone --quiet "$repo_url" "$tap_dir" >/dev/null 2>"$clone_stderr"; then
+  detail="$(redact_token "$(cat "$clone_stderr" 2>/dev/null || true)")"
+  if [ -n "$detail" ]; then
+    fail "failed to clone Homebrew tap repository: ${detail}"
+  fi
   fail "failed to clone Homebrew tap repository"
+fi
 
 if git -C "$tap_dir" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
   git -C "$tap_dir" checkout --quiet -B "$branch" "origin/${branch}"
@@ -77,7 +95,13 @@ if git -C "$tap_dir" diff --cached --quiet; then
 fi
 
 git -C "$tap_dir" commit --quiet -m "chore(homebrew): update jitguard formula to v${version}"
-git -C "$tap_dir" push --quiet origin "HEAD:refs/heads/${branch}" ||
+push_stderr="$tmp_dir/push.stderr"
+if ! git -C "$tap_dir" push --quiet origin "HEAD:refs/heads/${branch}" >/dev/null 2>"$push_stderr"; then
+  detail="$(redact_token "$(cat "$push_stderr" 2>/dev/null || true)")"
+  if [ -n "$detail" ]; then
+    fail "failed to push Homebrew formula to JITGuard/homebrew-tap: ${detail}"
+  fi
   fail "failed to push Homebrew formula to JITGuard/homebrew-tap"
+fi
 
 printf 'Published Homebrew formula for v%s to JITGuard/homebrew-tap\n' "$version"

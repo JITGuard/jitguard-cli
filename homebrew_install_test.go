@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,80 @@ import (
 	"time"
 
 	"github.com/JITGuard/jitguard-cli/internal/homebrew"
+	"github.com/JITGuard/jitguard-cli/internal/release"
 )
+
+const homebrewTestTap = "jitguardtest/tap"
+
+func runBrewCommand(brew string, env map[string]string, timeout time.Duration, args ...string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, brew, args...)
+	cmd.Env = installerEnv(env)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return 1, string(output), fmt.Errorf("brew %v timed out: %w", args, ctx.Err())
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return 1, string(output), fmt.Errorf("brew %v: %w", args, err)
+		}
+		return exitErr.ExitCode(), string(output), nil
+	}
+	return 0, string(output), nil
+}
+
+func newIsolatedHomebrew(t *testing.T) (string, string, map[string]string) {
+	t.Helper()
+	realBrew, err := exec.LookPath("brew")
+	if err != nil {
+		t.Fatal("JITGUARD_TEST_HOMEBREW=1 but brew is not on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	repoOutput, err := exec.CommandContext(ctx, realBrew, "--repository").Output()
+	if err != nil {
+		t.Fatalf("brew --repository: %v", err)
+	}
+	repo := strings.TrimSpace(string(repoOutput))
+
+	prefixDir := filepath.Join(t.TempDir(), "homebrew")
+	for _, dir := range []string{"bin", "Cellar", "opt", "etc", "Library/Taps", "var/homebrew/linked"} {
+		if err := os.MkdirAll(filepath.Join(prefixDir, filepath.FromSlash(dir)), 0o755); err != nil {
+			t.Fatalf("create isolated Homebrew dir: %v", err)
+		}
+	}
+	brewScript, err := os.ReadFile(filepath.Join(repo, "bin", "brew"))
+	if err != nil {
+		t.Fatalf("read Homebrew brew script: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(prefixDir, "bin", "brew"), brewScript, 0o755); err != nil {
+		t.Fatalf("write isolated brew script: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(repo, "Library", "Homebrew"), filepath.Join(prefixDir, "Library", "Homebrew")); err != nil {
+		t.Fatalf("link Homebrew library: %v", err)
+	}
+
+	env := map[string]string{
+		"HOME":                                   t.TempDir(),
+		"HOMEBREW_NO_AUTO_UPDATE":                "1",
+		"HOMEBREW_NO_ANALYTICS":                  "1",
+		"HOMEBREW_NO_ENV_HINTS":                  "1",
+		"HOMEBREW_NO_INSTALL_CLEANUP":            "1",
+		"HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
+		"HOMEBREW_NO_AUTOREMOVE":                 "1",
+		"HOMEBREW_NO_INSTALL_FROM_API":           "1",
+		"HOMEBREW_CACHE":                         t.TempDir(),
+		"HOMEBREW_TEMP":                          t.TempDir(),
+		"HOMEBREW_LOGS":                          t.TempDir(),
+		"XDG_CONFIG_HOME":                        t.TempDir(),
+		"XDG_CACHE_HOME":                         t.TempDir(),
+		"XDG_DATA_HOME":                          t.TempDir(),
+		"PATH":                                   filepath.Join(prefixDir, "bin") + ":" + os.Getenv("PATH"),
+	}
+	return filepath.Join(prefixDir, "bin", "brew"), prefixDir, env
+}
 
 func TestHomebrewFormulaInstalls(t *testing.T) {
 	if os.Getenv("JITGUARD_TEST_HOMEBREW") != "1" {
@@ -29,29 +103,21 @@ func TestHomebrewFormulaInstalls(t *testing.T) {
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		t.Skipf("unsupported architecture %s", runtime.GOARCH)
 	}
-	brew, err := exec.LookPath("brew")
-	if err != nil {
-		t.Fatal("JITGUARD_TEST_HOMEBREW=1 but brew is not on PATH")
-	}
 
+	brew, prefixDir, brewEnv := newIsolatedHomebrew(t)
 	const version = "9.9.9"
+	spec := release.Spec()
 	binary := buildFixtureBinary(t, runtime.GOOS, runtime.GOARCH, version)
 
-	platforms := [][2]string{
-		{"darwin", "amd64"},
-		{"darwin", "arm64"},
-		{"linux", "amd64"},
-		{"linux", "arm64"},
-	}
 	files := map[string][]byte{}
 	checksumLines := []string{}
-	for _, platform := range platforms {
-		name := fmt.Sprintf("jitguard_%s_%s_%s.zip", version, platform[0], platform[1])
-		payload := []byte("fixture for " + platform[0] + "/" + platform[1])
-		if platform[0] == runtime.GOOS && platform[1] == runtime.GOARCH {
+	for _, platform := range spec.HomebrewPlatforms() {
+		name := spec.ArchiveName(version, platform)
+		payload := []byte("fixture for " + platform.String())
+		if platform.OS == runtime.GOOS && platform.Arch == runtime.GOARCH {
 			payload = binary
 		}
-		archive := zipReleaseFixture(t, "jitguard", payload)
+		archive := zipReleaseFixture(t, spec.Binary, payload)
 		files[name] = archive
 		digest := sha256.Sum256(archive)
 		checksumLines = append(checksumLines, fmt.Sprintf("%s  %s", hex.EncodeToString(digest[:]), name))
@@ -80,7 +146,6 @@ func TestHomebrewFormulaInstalls(t *testing.T) {
 		t.Fatalf("render formula: %v", err)
 	}
 
-	tapName := fmt.Sprintf("jitguardtest%x/tap", time.Now().UnixNano())
 	tapRepo := filepath.Join(t.TempDir(), "homebrew-tap")
 	if err := os.MkdirAll(filepath.Join(tapRepo, "Formula"), 0o755); err != nil {
 		t.Fatalf("mkdir tap formula dir: %v", err)
@@ -101,55 +166,42 @@ func TestHomebrewFormulaInstalls(t *testing.T) {
 		}
 	}
 
-	brewEnv := installerEnv(map[string]string{
-		"HOMEBREW_NO_AUTO_UPDATE":                "1",
-		"HOMEBREW_NO_ANALYTICS":                  "1",
-		"HOMEBREW_NO_ENV_HINTS":                  "1",
-		"HOMEBREW_NO_INSTALL_CLEANUP":            "1",
-		"HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
-		"HOMEBREW_NO_AUTOREMOVE":                 "1",
-		// Homebrew 7+ stores tap trust outside the tap; isolate it per test.
-		"XDG_CONFIG_HOME": t.TempDir(),
-	})
-	runBrew := func(args ...string) (int, string) {
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, brew, args...)
-		cmd.Env = brewEnv
-		output, err := cmd.CombinedOutput()
-		code := 0
+	runBrew := func(timeout time.Duration, args ...string) (int, string) {
+		code, output, err := runBrewCommand(brew, brewEnv, timeout, args...)
 		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				code = exitErr.ExitCode()
-			} else {
-				t.Fatalf("brew %v: %v\n%s", args, err, output)
-			}
+			t.Fatalf("brew %v: %v\n%s", args, err, output)
 		}
-		return code, string(output)
+		return code, output
 	}
 
 	t.Cleanup(func() {
-		_, _ = runBrew("uninstall", "--formula", tapName+"/jitguard")
-		_, _ = runBrew("untap", tapName)
+		_, _, _ = runBrewCommand(brew, brewEnv, 60*time.Second, "uninstall", "--formula", homebrewTestTap+"/jitguard")
+		_, _, _ = runBrewCommand(brew, brewEnv, 60*time.Second, "untap", homebrewTestTap)
 	})
 
-	if code, output := runBrew("tap", tapName, "file://"+tapRepo); code != 0 {
+	if code, output := runBrew(120*time.Second, "tap", homebrewTestTap, "file://"+tapRepo); code != 0 {
 		t.Fatalf("brew tap failed (exit %d):\n%s", code, output)
 	}
-	if code, output := runBrew("trust", tapName); code != 0 {
-		// Older Homebrew versions do not require tap trust.
+	if code, output := runBrew(120*time.Second, "trust", homebrewTestTap); code != 0 {
 		if !strings.Contains(strings.ToLower(output), "unknown command") {
 			t.Fatalf("brew trust failed (exit %d):\n%s", code, output)
 		}
 	}
-	if code, output := runBrew("install", tapName+"/jitguard"); code != 0 {
+	if code, output := runBrew(180*time.Second, "install", homebrewTestTap+"/jitguard"); code != 0 {
 		t.Fatalf("brew install formula failed (exit %d):\n%s\nformula:\n%s", code, output, formula)
 	}
-	prefixOutput, err := exec.CommandContext(t.Context(), brew, "--prefix").Output()
-	if err != nil {
-		t.Fatalf("brew --prefix: %v", err)
+	code, prefixOutput := runBrew(30*time.Second, "--prefix")
+	if code != 0 {
+		t.Fatalf("brew --prefix failed (exit %d):\n%s", code, prefixOutput)
 	}
-	installedPath := filepath.Join(strings.TrimSpace(string(prefixOutput)), "bin", "jitguard")
+	physicalPrefix, err := filepath.EvalSymlinks(prefixDir)
+	if err != nil {
+		t.Fatalf("resolve isolated prefix: %v", err)
+	}
+	if got := strings.TrimSpace(prefixOutput); got != physicalPrefix {
+		t.Fatalf("brew --prefix = %q, want isolated prefix %q", got, physicalPrefix)
+	}
+	installedPath := filepath.Join(physicalPrefix, "bin", "jitguard")
 	info, err := os.Stat(installedPath)
 	if err != nil {
 		t.Fatalf("homebrew-installed jitguard missing at %s: %v", installedPath, err)
@@ -169,7 +221,7 @@ func TestHomebrewFormulaInstalls(t *testing.T) {
 	if body["version"] != version {
 		t.Fatalf("homebrew-installed version = %q, want %q", body["version"], version)
 	}
-	if code, output := runBrew("test", tapName+"/jitguard"); code != 0 {
+	if code, output := runBrew(60*time.Second, "test", homebrewTestTap+"/jitguard"); code != 0 {
 		t.Fatalf("brew test jitguard failed (exit %d):\n%s", code, output)
 	}
 }

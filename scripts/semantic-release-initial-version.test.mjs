@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { INITIAL_VERSION, verifyRelease } from './semantic-release-initial-version.mjs'
+import { verifyRelease } from './semantic-release-initial-version.mjs'
 
 function context(overrides = {}) {
   return {
@@ -16,7 +16,6 @@ function context(overrides = {}) {
 test('pins the first stable release to 0.1.0', async () => {
   const ctx = context()
   await verifyRelease({}, ctx)
-  assert.equal(INITIAL_VERSION, '0.1.0')
   assert.equal(ctx.nextRelease.version, '0.1.0')
   assert.equal(ctx.nextRelease.gitTag, 'v0.1.0')
   assert.equal(ctx.nextRelease.name, 'v0.1.0')
@@ -27,6 +26,13 @@ test('pins the first prerelease to 0.1.0-<channel>.1', async () => {
   await verifyRelease({}, ctx)
   assert.equal(ctx.nextRelease.version, '0.1.0-next.1')
   assert.equal(ctx.nextRelease.gitTag, 'v0.1.0-next.1')
+})
+
+test('applies the configured tag format to the first release', async () => {
+  const ctx = context({ options: { tagFormat: 'release-${version}' } })
+  await verifyRelease({}, ctx)
+  assert.equal(ctx.nextRelease.gitTag, 'release-0.1.0')
+  assert.equal(ctx.nextRelease.name, 'release-0.1.0')
 })
 
 test('leaves later releases untouched', async () => {

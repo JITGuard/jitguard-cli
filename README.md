@@ -66,8 +66,10 @@ the signature and signing key from GitHub Releases, verifies the signature and
 checksum, and only then installs `jitguard`. It installs to
 `$HOME/.local/bin` for normal users or `/usr/local/bin` when run as root
 (override with `--dir` or `JITGUARD_INSTALL_DIR`) and adds that directory to
-your shell profile if it is not already on `PATH`. Use `--version` to pin a
-release.
+the profile for your shell if it is not already on `PATH` (for example
+`~/.zprofile` for zsh, `~/.profile`/`~/.bashrc` for bash, or
+`~/.config/fish/config.fish` for fish) and reports the exact profile it
+updated. Use `--version` to pin a release.
 
 Do not pipe an unverified script into a shell. Download the installer, inspect
 it, then run it:
@@ -94,8 +96,10 @@ Git for Windows or Gpg4win). The installer detects the OS and architecture,
 downloads the matching archive, `SHA256SUMS`, the signature and signing key,
 verifies the GPG signature and SHA-256 checksum, and only then installs
 `jitguard.exe` to `%LOCALAPPDATA%\JITGuard\bin` and adds that directory to the
-user `PATH`. Use `-InstallDir` or `JITGUARD_INSTALL_DIR` to override the
-location.
+user `PATH` while preserving the registry value kind of existing entries. On
+macOS and Linux it updates the user's shell profile (`~/.zprofile` for zsh and
+`~/.profile`/`~/.bashrc` for bash). Use `-InstallDir` or
+`JITGUARD_INSTALL_DIR` to override the location.
 
 Download, inspect, then run:
 
@@ -341,7 +345,10 @@ github-actions to DeploymentRole chain. The first release is pinned to
 The workflow uploads the archives, `SHA256SUMS`, signature, public signing key,
 rendered Homebrew formula and installers, attests build provenance, and — when
 `HOMEBREW_TAP_ENABLED` is set — publishes the formula to
-`JITGuard/homebrew-tap`. A manual `goreleaser release` must set
+`JITGuard/homebrew-tap`. After publishing, the `verify-release` job downloads
+those release assets, verifies the signature and archive checksums, and runs
+the released `install.sh` in a fresh pinned Ubuntu container to execute
+`jitguard version --json`. A manual `goreleaser release` must set
 `GORELEASER_CURRENT_TAG` to the semantic-release tag because GoReleaser's own
 tag detection can pick a prerelease when stable and prerelease tags share a
 commit.
@@ -350,8 +357,9 @@ See [docs/RELEASING.md](docs/RELEASING.md) for prerequisites (including
 creating the Homebrew tap repository and token), the server version-pinning
 procedure, and verification commands. CI validates `.releaserc.json`, tests
 the release plugin and installer scripts, runs `goreleaser check`, exercises
-the PowerShell installer on Windows and the Homebrew formula on macOS and
-Linux, and scans the checked-out tree with gitleaks.
+the PowerShell installer on Windows, installs the bash installer in a fresh
+pinned container against a fixture release, exercises the Homebrew formula on
+macOS and Linux, and scans the checked-out tree with gitleaks.
 
 ## Development
 

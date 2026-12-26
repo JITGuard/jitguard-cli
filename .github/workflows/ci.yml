@@ -105,7 +105,7 @@ jobs:
       - name: Test release tooling scripts
         run: |
           npm test
-          bash -n scripts/install.sh scripts/publish-release.sh scripts/publish-homebrew.sh
+          bash -n scripts/install.sh scripts/publish-release.sh scripts/publish-homebrew.sh scripts/release-common.sh scripts/verify-release-assets.sh
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -127,29 +127,33 @@ jobs:
       - name: Locate GnuPG
         shell: pwsh
         run: |
-          $candidates = @(
-            'C:\Program Files\Git\usr\bin\gpg.exe',
-            'C:\Program Files (x86)\GnuPG\bin\gpg.exe',
-            'C:\Program Files\GnuPG\bin\gpg.exe'
-          )
-          $gpg = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if ($gpg) {
-            $versionLine = (& $gpg --version | Select-Object -First 1)
-            if ($versionLine -match 'gpg \(GnuPG\) 1\.') { $gpg = $null }
+          function Find-GnuPg {
+            $candidates = @(
+              'C:\Program Files\Git\usr\bin\gpg.exe',
+              'C:\Program Files\GnuPG\bin\gpg.exe',
+              'C:\Program Files (x86)\GnuPG\bin\gpg.exe'
+            )
+            foreach ($candidate in $candidates) {
+              if (-not (Test-Path -LiteralPath $candidate)) { continue }
+              $versionLine = (& $candidate --version 2>$null | Select-Object -First 1)
+              if ($versionLine -match '^gpg \(GnuPG\) (\d+)\.' -and [int]$Matches[1] -ge 2) {
+                return [pscustomobject]@{ Path = $candidate; VersionLine = $versionLine }
+              }
+            }
+            return $null
+          }
+          $gpg = Find-GnuPg
+          if (-not $gpg) {
+            choco install gnupg --version=2.5.21 -y --no-progress --limit-output
+            $gpg = Find-GnuPg
           }
           if (-not $gpg) {
-            choco install gnupg -y --no-progress --limit-output
-            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-            $gpg = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            choco install gpg4win --version=5.1.2 -y --no-progress --limit-output
+            $gpg = Find-GnuPg
           }
-          if (-not $gpg) {
-            choco install gpg4win -y --no-progress --limit-output
-            $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-            $gpg = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $gpg) { throw 'GnuPG (gpg) not found' }
-          Split-Path $gpg | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $gpg --version | Select-Object -First 1
+          if (-not $gpg) { throw 'GnuPG 2 (gpg) not found' }
+          Split-Path $gpg.Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $gpg.Path --version | Select-Object -First 1
 
       - name: Test PowerShell installer
         shell: pwsh
@@ -182,3 +186,19 @@ jobs:
             eval "$(brew shellenv)"
           fi
           go test . -run TestHomebrewFormulaInstalls -count=1 -v
+
+  installer-container:
+    name: Installer (fresh Linux container)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test bash installer in a fresh container
+        env:
+          JITGUARD_TEST_INSTALLER_CONTAINER: "1"
+        run: go test . -run TestInstallerBashInFreshContainer -count=1 -v

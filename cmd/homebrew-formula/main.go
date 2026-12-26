@@ -13,7 +13,7 @@ func main() {
 	version := flag.String("version", "", "release version without the v prefix")
 	checksumsPath := flag.String("checksums", "", "path to the release SHA256SUMS file")
 	outputPath := flag.String("output", "", "path to write the rendered formula")
-	baseURL := flag.String("base-url", homebrew.DefaultReleaseDownloadBaseURL, "release download base URL")
+	baseURL := flag.String("base-url", homebrew.DefaultReleaseDownloadBaseURL(), "release download base URL")
 	flag.Parse()
 
 	if *version == "" || *checksumsPath == "" || *outputPath == "" {

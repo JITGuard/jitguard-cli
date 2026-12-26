@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     # Restrict the release environment to release branches; automatic releases need no reviewers.
     environment: release
+    outputs:
+      tag: ${{ steps.release_tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -119,8 +121,8 @@ jobs:
         with:
           subject-path: |
             dist/*.zip
-            dist/*_SHA256SUMS
-            dist/*_SHA256SUMS.sig
+            dist/jitguard_*_SHA256SUMS
+            dist/jitguard_*_SHA256SUMS.sig
             dist/jitguard-cli-signing-key.asc
             dist/jitguard.rb
             scripts/install.sh
@@ -138,8 +140,55 @@ jobs:
           fi
           bash scripts/publish-homebrew.sh "${JITGUARD_RELEASE_TAG#v}" dist/jitguard.rb
 
+      - name: Record release tag
+        id: release_tag
+        if: always()
+        run: printf 'tag=%s\n' "${JITGUARD_RELEASE_TAG:-}" >> "$GITHUB_OUTPUT"
+
       - name: Shred signing material
         if: always()
         run: |
           shred -u "$RUNNER_TEMP/gpg-private-key.asc" "$RUNNER_TEMP/gpg-passphrase" "$RUNNER_TEMP/gpg-fingerprint" 2>/dev/null || true
           gpgconf --kill gpg-agent 2>/dev/null || true
+
+  verify-release:
+    name: Verify release assets
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
+          ls -l release-assets
+
+      - name: Verify signature and checksums
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: bash scripts/verify-release-assets.sh "$RELEASE_TAG" release-assets
+
+      - name: Install and run in a fresh Linux container
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e RELEASE_TAG="$RELEASE_TAG" \
+            -v "$PWD/release-assets:/release:ro" \
+            ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 \
+            bash -euxo pipefail -c '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg unzip >/dev/null
+              cp /release/install.sh /tmp/install.sh
+              bash /tmp/install.sh --version "$RELEASE_TAG"
+              jitguard version --json
+            '

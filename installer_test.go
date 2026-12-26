@@ -20,30 +20,52 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/JITGuard/jitguard-cli/internal/release"
 )
 
 const (
 	installerFixtureVersion    = "1.2.3"
 	installerFixtureTag        = "v1.2.3"
 	installerFixturePassphrase = "test-passphrase"
-	installerPublicKeyFile     = "jitguard-cli-signing-key.asc"
+	installerContainerImage    = "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 )
 
 type installerFixture struct {
-	t             *testing.T
-	version       string
-	tag           string
-	osName        string
-	arch          string
-	archiveFile   string
-	checksumFile  string
-	signatureFile string
-	gnupgHome     string
-	fingerprint   string
-	files         map[string][]byte
-	mu            sync.Mutex
-	server        *httptest.Server
-	baseURL       string
+	t           *testing.T
+	spec        release.Manifest
+	version     string
+	tag         string
+	platform    release.Platform
+	gnupgHome   string
+	fingerprint string
+	files       map[string][]byte
+	mu          sync.Mutex
+	server      *httptest.Server
+	baseURL     string
+}
+
+func (f *installerFixture) archiveFile() string {
+	return f.spec.ArchiveName(f.version, f.platform)
+}
+
+func (f *installerFixture) checksumFile() string {
+	return f.spec.ChecksumName(f.version)
+}
+
+func (f *installerFixture) signatureFile() string {
+	return f.spec.SignatureName(f.version)
+}
+
+func (f *installerFixture) publicKeyFile() string {
+	return f.spec.SigningKeyAsset
+}
+
+func (f *installerFixture) binaryName() string {
+	if f.platform.OS == "windows" {
+		return f.spec.Binary + ".exe"
+	}
+	return f.spec.Binary
 }
 
 func installerEnv(overrides map[string]string) []string {
@@ -157,7 +179,7 @@ func newInstallerFixture(t *testing.T) *installerFixture {
 	}
 	runFixtureGPG(t, gnupgHome,
 		"--batch", "--no-tty", "--pinentry-mode", "loopback", "--passphrase", installerFixturePassphrase,
-		"--quick-generate-key", "JITGuard Test Signing <test@jitguard.local>", "rsa2048", "sign", "1d",
+		"--quick-generate-key", "JITGuard Test Signing <test@jitguard.local>", "ed25519", "sign", "1d",
 	)
 	listing := runFixtureGPG(t, gnupgHome, "--batch", "--with-colons", "--list-secret-keys")
 	fingerprint := ""
@@ -173,47 +195,39 @@ func newInstallerFixture(t *testing.T) *installerFixture {
 	}
 	publicKey := runFixtureGPG(t, gnupgHome, "--batch", "--armor", "--export", fingerprint)
 
+	spec := release.Spec()
+	platform := release.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}
 	fixture := &installerFixture{
-		t:             t,
-		version:       installerFixtureVersion,
-		tag:           installerFixtureTag,
-		osName:        runtime.GOOS,
-		arch:          runtime.GOARCH,
-		archiveFile:   fmt.Sprintf("jitguard_%s_%s_%s.zip", installerFixtureVersion, runtime.GOOS, runtime.GOARCH),
-		checksumFile:  fmt.Sprintf("jitguard_%s_SHA256SUMS", installerFixtureVersion),
-		signatureFile: fmt.Sprintf("jitguard_%s_SHA256SUMS.sig", installerFixtureVersion),
-		gnupgHome:     gnupgHome,
-		fingerprint:   fingerprint,
-		files:         map[string][]byte{},
-	}
-	binaryName := "jitguard"
-	if runtime.GOOS == "windows" {
-		binaryName += ".exe"
+		t:           t,
+		spec:        spec,
+		version:     installerFixtureVersion,
+		tag:         installerFixtureTag,
+		platform:    platform,
+		gnupgHome:   gnupgHome,
+		fingerprint: fingerprint,
+		files:       map[string][]byte{},
 	}
 	binary := buildFixtureBinary(t, runtime.GOOS, runtime.GOARCH, installerFixtureVersion)
-	archive := zipReleaseFixture(t, binaryName, binary)
+	archive := zipReleaseFixture(t, fixture.binaryName(), binary)
 	digest := sha256.Sum256(archive)
 	checksums := fmt.Sprintf("%s  %s\n%s  jitguard_%s_freebsd_amd64.zip\n",
-		hex.EncodeToString(digest[:]), fixture.archiveFile, strings.Repeat("0", 64), fixture.version)
-	fixture.files[fixture.archiveFile] = archive
-	fixture.files[installerPublicKeyFile] = publicKey
+		hex.EncodeToString(digest[:]), fixture.archiveFile(), strings.Repeat("0", 64), fixture.version)
+	fixture.files[fixture.archiveFile()] = archive
+	fixture.files[fixture.publicKeyFile()] = publicKey
 	fixture.setChecksumsAndSign(t, []byte(checksums))
 	return fixture
 }
 
 func (f *installerFixture) clone() *installerFixture {
 	copyFixture := &installerFixture{
-		t:             f.t,
-		version:       f.version,
-		tag:           f.tag,
-		osName:        f.osName,
-		arch:          f.arch,
-		archiveFile:   f.archiveFile,
-		checksumFile:  f.checksumFile,
-		signatureFile: f.signatureFile,
-		gnupgHome:     f.gnupgHome,
-		fingerprint:   f.fingerprint,
-		files:         make(map[string][]byte, len(f.files)),
+		t:           f.t,
+		spec:        f.spec,
+		version:     f.version,
+		tag:         f.tag,
+		platform:    f.platform,
+		gnupgHome:   f.gnupgHome,
+		fingerprint: f.fingerprint,
+		files:       make(map[string][]byte, len(f.files)),
 	}
 	for name, data := range f.files {
 		copyFixture.files[name] = append([]byte(nil), data...)
@@ -224,11 +238,11 @@ func (f *installerFixture) clone() *installerFixture {
 func (f *installerFixture) setChecksumsAndSign(t *testing.T, content []byte) {
 	t.Helper()
 	tempDir := t.TempDir()
-	checksumPath := filepath.Join(tempDir, f.checksumFile)
+	checksumPath := filepath.Join(tempDir, f.checksumFile())
 	if err := os.WriteFile(checksumPath, content, 0o600); err != nil {
 		t.Fatalf("write checksum fixture: %v", err)
 	}
-	signaturePath := filepath.Join(tempDir, f.signatureFile)
+	signaturePath := filepath.Join(tempDir, f.signatureFile())
 	runFixtureGPG(t, f.gnupgHome,
 		"--batch", "--no-tty", "--yes", "--pinentry-mode", "loopback", "--passphrase", installerFixturePassphrase,
 		"--local-user", f.fingerprint, "--detach-sign", "--output", signaturePath, checksumPath,
@@ -239,8 +253,8 @@ func (f *installerFixture) setChecksumsAndSign(t *testing.T, content []byte) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.files[f.checksumFile] = append([]byte(nil), content...)
-	f.files[f.signatureFile] = signature
+	f.files[f.checksumFile()] = append([]byte(nil), content...)
+	f.files[f.signatureFile()] = signature
 }
 
 func (f *installerFixture) setFile(name string, data []byte) {
@@ -262,7 +276,7 @@ func (f *installerFixture) getFile(name string) ([]byte, bool) {
 	return append([]byte(nil), data...), ok
 }
 
-func (f *installerFixture) start(t *testing.T) {
+func (f *installerFixture) start(t *testing.T) *installerFixture {
 	t.Helper()
 	if f.server != nil {
 		t.Fatal("fixture server already started")
@@ -290,6 +304,12 @@ func (f *installerFixture) start(t *testing.T) {
 	f.server = httptest.NewServer(handler)
 	f.baseURL = f.server.URL + basePath
 	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *installerFixture) cloneStarted(t *testing.T) *installerFixture {
+	t.Helper()
+	return f.clone().start(t)
 }
 
 func runProcess(t *testing.T, name string, env map[string]string, args ...string) (int, string, string) {
@@ -325,6 +345,49 @@ func scriptPath(t *testing.T, name string) string {
 	return path
 }
 
+func installerScriptEnv(baseURL, homeDir, installDir string, extra map[string]string) map[string]string {
+	env := map[string]string{
+		"HOME":                                 homeDir,
+		"SHELL":                                "/bin/bash",
+		"XDG_BIN_HOME":                         "",
+		"JITGUARD_INSTALL_BASE_URL":            baseURL,
+		"JITGUARD_INSTALL_DIR":                 installDir,
+		"JITGUARD_INSTALL_VERSION":             "",
+		"JITGUARD_VERSION":                     "",
+		"JITGUARD_INSTALL_OS":                  "",
+		"JITGUARD_INSTALL_ARCH":                "",
+		"JITGUARD_INSTALL_SIGNING_FINGERPRINT": "",
+		"JITGUARD_INSTALL_NO_PATH_UPDATE":      "1",
+	}
+	for key, value := range extra {
+		env[key] = value
+	}
+	return env
+}
+
+func runBashInstaller(t *testing.T, baseURL, homeDir, installDir string, extra map[string]string, args ...string) (int, string, string) {
+	t.Helper()
+	script := scriptPath(t, "install.sh")
+	return runProcess(t, "bash", installerScriptEnv(baseURL, homeDir, installDir, extra), append([]string{script}, args...)...)
+}
+
+func requireBashInstallerTools(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("bash installer targets macOS and Linux; PowerShell installer is exercised on Windows")
+	}
+	for _, command := range []string{"bash", "curl", "unzip", "gpg"} {
+		if _, err := exec.LookPath(command); err != nil {
+			t.Skipf("%s not available", command)
+		}
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		if _, err := exec.LookPath("shasum"); err != nil {
+			t.Skip("neither sha256sum nor shasum available")
+		}
+	}
+}
+
 func assertInstalledVersion(t *testing.T, binaryPath, wantVersion string) {
 	t.Helper()
 	info, err := os.Stat(binaryPath)
@@ -358,45 +421,73 @@ func assertNotInstalled(t *testing.T, binaryPath string) {
 	}
 }
 
-type installerFailureCase struct {
+func assertProfileAddsDir(t *testing.T, homeDir, profileRelative, installDir string) {
+	t.Helper()
+	profilePath := filepath.Join(homeDir, filepath.FromSlash(profileRelative))
+	data, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatalf("read profile %s: %v", profilePath, err)
+	}
+	if !strings.Contains(string(data), "# Added by jitguard installer") || !strings.Contains(string(data), "export PATH=") {
+		t.Fatalf("profile %s does not add jitguard PATH:\n%s", profilePath, data)
+	}
+	if strings.Contains(profileRelative, "fish") {
+		return
+	}
+	script := fmt.Sprintf(". \"$HOME/%s\"; command -v jitguard", profileRelative)
+	env := map[string]string{"HOME": homeDir, "PATH": os.Getenv("PATH")}
+	code, stdout, stderr := runProcess(t, "bash", env, "-c", script)
+	if code != 0 {
+		t.Fatalf("sourcing %s failed: exit=%d stdout=%q stderr=%q", profileRelative, code, stdout, stderr)
+	}
+	want := filepath.Join(installDir, "jitguard")
+	if got := strings.TrimSpace(stdout); got != want {
+		t.Fatalf("profile %s resolves jitguard to %q, want %q\nprofile:\n%s", profileRelative, got, want, data)
+	}
+}
+
+func installerFailureCases() []struct {
 	name   string
 	mutate func(t *testing.T, f *installerFixture)
 	env    func(f *installerFixture) map[string]string
 	want   string
-}
-
-func installerFailureCases() []installerFailureCase {
-	return []installerFailureCase{
+} {
+	return []struct {
+		name   string
+		mutate func(t *testing.T, f *installerFixture)
+		env    func(f *installerFixture) map[string]string
+		want   string
+	}{
 		{
 			name: "tampered archive",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.archiveFile)
+				data, ok := f.getFile(f.archiveFile())
 				if !ok {
 					t.Fatal("archive fixture missing")
 				}
-				f.setFile(f.archiveFile, append(data, 0))
+				f.setFile(f.archiveFile(), append(data, 0))
 			},
 			want: "checksum mismatch",
 		},
 		{
 			name: "tampered checksums",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.checksumFile)
+				data, ok := f.getFile(f.checksumFile())
 				if !ok {
 					t.Fatal("checksum fixture missing")
 				}
-				f.setFile(f.checksumFile, append(data, []byte("tampered\n")...))
+				f.setFile(f.checksumFile(), append(data, []byte("tampered\n")...))
 			},
 			want: "GPG signature verification failed",
 		},
 		{
 			name: "tampered signature",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.signatureFile)
+				data, ok := f.getFile(f.signatureFile())
 				if !ok || len(data) < 4 {
 					t.Fatal("signature fixture missing")
 				}
-				f.setFile(f.signatureFile, data[:len(data)-4])
+				f.setFile(f.signatureFile(), data[:len(data)-4])
 			},
 			want: "GPG signature verification failed",
 		},
@@ -410,20 +501,20 @@ func installerFailureCases() []installerFailureCase {
 		{
 			name: "missing public key asset",
 			mutate: func(t *testing.T, f *installerFixture) {
-				f.removeFile(installerPublicKeyFile)
+				f.removeFile(f.publicKeyFile())
 			},
 			want: "failed to download",
 		},
 		{
 			name: "missing checksum entry",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.checksumFile)
+				data, ok := f.getFile(f.checksumFile())
 				if !ok {
 					t.Fatal("checksum fixture missing")
 				}
 				kept := []string{}
 				for _, line := range strings.Split(string(data), "\n") {
-					if strings.TrimSpace(line) == "" || strings.Contains(line, "  "+f.archiveFile) {
+					if strings.TrimSpace(line) == "" || strings.Contains(line, "  "+f.archiveFile()) {
 						continue
 					}
 					kept = append(kept, line)
@@ -435,270 +526,564 @@ func installerFailureCases() []installerFailureCase {
 	}
 }
 
-func TestInstallerBash(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("bash installer targets macOS and Linux; PowerShell installer is exercised on Windows")
+func TestInstallerBashInstallsVerifiedRelease(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	installDir := filepath.Join(t.TempDir(), "bin")
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, t.TempDir(), installDir, nil)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	for _, command := range []string{"bash", "curl", "unzip", "gpg"} {
-		if _, err := exec.LookPath(command); err != nil {
-			t.Skipf("%s not available", command)
-		}
+	assertInstalledVersion(t, filepath.Join(installDir, "jitguard"), f.version)
+	if !strings.Contains(stdout, "Installed jitguard "+f.version) {
+		t.Fatalf("stdout = %q, want installed message", stdout)
 	}
-	base := newInstallerFixture(t)
-	script := scriptPath(t, "install.sh")
-
-	bashEnv := func(f *installerFixture, installDir, homeDir string, extra map[string]string) map[string]string {
-		env := map[string]string{
-			"HOME":                            homeDir,
-			"JITGUARD_INSTALL_BASE_URL":       f.baseURL,
-			"JITGUARD_INSTALL_DIR":            installDir,
-			"JITGUARD_INSTALL_VERSION":        "",
-			"JITGUARD_INSTALL_NO_PATH_UPDATE": "1",
-		}
-		for key, value := range extra {
-			env[key] = value
-		}
-		return env
-	}
-
-	t.Run("installs latest verified release and updates profile PATH", func(t *testing.T) {
-		f := base.clone()
-		f.start(t)
-		installDir := filepath.Join(t.TempDir(), "bin")
-		homeDir := t.TempDir()
-		env := bashEnv(f, installDir, homeDir, map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0"})
-		code, stdout, stderr := runProcess(t, "bash", env, script)
-		if code != 0 {
-			t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
-		}
-		assertInstalledVersion(t, filepath.Join(installDir, "jitguard"), f.version)
-		if !strings.Contains(stdout, "Installed jitguard 1.2.3") {
-			t.Fatalf("stdout = %q, want installed message", stdout)
-		}
-		profile, err := os.ReadFile(filepath.Join(homeDir, ".profile"))
-		if err != nil {
-			t.Fatalf("read profile: %v", err)
-		}
-		if !strings.Contains(string(profile), "export PATH=\""+installDir+":$PATH\"") {
-			t.Fatalf("profile does not add %s to PATH:\n%s", installDir, profile)
-		}
-	})
-
-	t.Run("supports --version and --dir flags", func(t *testing.T) {
-		f := base.clone()
-		f.start(t)
-		installDir := filepath.Join(t.TempDir(), "custom-bin")
-		homeDir := t.TempDir()
-		env := bashEnv(f, "", homeDir, map[string]string{"JITGUARD_INSTALL_DIR": ""})
-		code, stdout, stderr := runProcess(t, "bash", env, script, "--version", "v1.2.3", "--dir", installDir)
-		if code != 0 {
-			t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
-		}
-		assertInstalledVersion(t, filepath.Join(installDir, "jitguard"), "1.2.3")
-	})
-
-	t.Run("fails closed on verification errors", func(t *testing.T) {
-		for _, tc := range installerFailureCases() {
-			t.Run(tc.name, func(t *testing.T) {
-				f := base.clone()
-				if tc.mutate != nil {
-					tc.mutate(t, f)
-				}
-				f.start(t)
-				installDir := filepath.Join(t.TempDir(), "bin")
-				extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
-				if tc.env != nil {
-					for key, value := range tc.env(f) {
-						extra[key] = value
-					}
-				}
-				env := bashEnv(f, installDir, t.TempDir(), extra)
-				code, stdout, stderr := runProcess(t, "bash", env, script)
-				if code == 0 {
-					t.Fatalf("install.sh succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
-				}
-				if !strings.Contains(stderr, tc.want) {
-					t.Fatalf("stderr = %q, want containing %q", stderr, tc.want)
-				}
-				assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
-			})
-		}
-	})
-
-	t.Run("rejects unsupported OS and architecture", func(t *testing.T) {
-		cases := []struct {
-			name string
-			env  map[string]string
-			want string
-		}{
-			{name: "os", env: map[string]string{"JITGUARD_INSTALL_OS": "plan9"}, want: "unsupported operating system"},
-			{name: "architecture", env: map[string]string{"JITGUARD_INSTALL_OS": "Linux", "JITGUARD_INSTALL_ARCH": "riscv64"}, want: "unsupported architecture"},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				f := base.clone()
-				f.start(t)
-				installDir := filepath.Join(t.TempDir(), "bin")
-				extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
-				for key, value := range tc.env {
-					extra[key] = value
-				}
-				env := bashEnv(f, installDir, t.TempDir(), extra)
-				code, stdout, stderr := runProcess(t, "bash", env, script)
-				if code == 0 || !strings.Contains(stderr, tc.want) {
-					t.Fatalf("exit=%d stderr=%q, want failure containing %q (stdout=%q)", code, stderr, tc.want, stdout)
-				}
-				assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
-			})
-		}
-	})
-
-	t.Run("rejects invalid version", func(t *testing.T) {
-		f := base.clone()
-		f.start(t)
-		installDir := filepath.Join(t.TempDir(), "bin")
-		env := bashEnv(f, installDir, t.TempDir(), map[string]string{"JITGUARD_INSTALL_VERSION": "../escape"})
-		code, stdout, stderr := runProcess(t, "bash", env, script)
-		if code == 0 || !strings.Contains(stderr, "invalid release version") {
-			t.Fatalf("exit=%d stdout=%q stderr=%q, want invalid version failure", code, stdout, stderr)
-		}
-		assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
-	})
 }
 
-func TestInstallerPowerShell(t *testing.T) {
+func TestInstallerBashSupportsVersionAndDirFlags(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	installDir := filepath.Join(t.TempDir(), "custom-bin")
+	homeDir := t.TempDir()
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, homeDir, "", nil, "--version", "v"+f.version, "--dir", installDir)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, "jitguard"), f.version)
+}
+
+func TestInstallerBashUpdatesBashProfilePath(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/bash"}
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, homeDir, installDir, env)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertProfileAddsDir(t, homeDir, ".profile", installDir)
+	if !strings.Contains(stderr, "~/.profile") {
+		t.Fatalf("stderr = %q, want accurate profile message mentioning ~/.profile", stderr)
+	}
+}
+
+func TestInstallerBashCreatesZshProfileOnFreshHome(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/zsh"}
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, homeDir, installDir, env)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertProfileAddsDir(t, homeDir, ".zprofile", installDir)
+	for _, absent := range []string{".profile", ".zshrc"} {
+		if _, err := os.Stat(filepath.Join(homeDir, absent)); !os.IsNotExist(err) {
+			t.Fatalf("fresh zsh home unexpectedly created %s (stat err = %v)", absent, err)
+		}
+	}
+	if !strings.Contains(stderr, "~/.zprofile") || strings.Contains(stderr, "~/.profile") {
+		t.Fatalf("stderr = %q, want accurate message mentioning only ~/.zprofile", stderr)
+	}
+}
+
+func TestInstallerBashQuotesInstallDirWithSpaceAndQuote(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin with space's")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/bash"}
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, homeDir, installDir, env)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, "jitguard"), f.version)
+	assertProfileAddsDir(t, homeDir, ".profile", installDir)
+}
+
+func TestInstallerBashNoPathUpdateLeavesProfilesUntouched(t *testing.T) {
+	requireBashInstallerTools(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "1"}
+	code, stdout, stderr := runBashInstaller(t, f.baseURL, homeDir, installDir, env)
+	if code != 0 {
+		t.Fatalf("install.sh exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, ".profile")); !os.IsNotExist(err) {
+		t.Fatalf("installer wrote .profile despite JITGUARD_INSTALL_NO_PATH_UPDATE=1 (stat err = %v)", err)
+	}
+	if !strings.Contains(stderr, "not on your PATH") || !strings.Contains(stderr, "export PATH=") {
+		t.Fatalf("stderr = %q, want PATH note with export snippet", stderr)
+	}
+}
+
+func TestInstallerBashRejectsUnsafeInstallDir(t *testing.T) {
+	requireBashInstallerTools(t)
+	cases := map[string]string{
+		"double quote": `bin"quote`,
+		"dollar":       "bin$HOME",
+		"backtick":     "bin`id`",
+		"newline":      "bin\nline",
+		"star":         "bin*glob",
+		"question":     "bin?glob",
+		"bracket":      "bin[abc]",
+		"colon":        "bin:path",
+		"semicolon":    "bin;path",
+	}
+	for name, suffix := range cases {
+		t.Run(name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			installDir := filepath.Join(t.TempDir(), suffix)
+			code, stdout, stderr := runBashInstaller(t, "http://127.0.0.1:9", homeDir, installDir, nil)
+			if code == 0 {
+				t.Fatalf("install.sh succeeded for unsafe dir %q; stdout=%q stderr=%q", installDir, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "invalid installation directory") {
+				t.Fatalf("stderr = %q, want invalid installation directory", stderr)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+		})
+	}
+}
+
+func TestInstallerBashFailsClosedOnVerificationErrors(t *testing.T) {
+	requireBashInstallerTools(t)
+	base := newInstallerFixture(t)
+	for _, tc := range installerFailureCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := base.cloneStarted(t)
+			if tc.mutate != nil {
+				tc.mutate(t, f)
+			}
+			installDir := filepath.Join(t.TempDir(), "bin")
+			extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
+			if tc.env != nil {
+				for key, value := range tc.env(f) {
+					extra[key] = value
+				}
+			}
+			code, stdout, stderr := runBashInstaller(t, f.baseURL, t.TempDir(), installDir, extra)
+			if code == 0 {
+				t.Fatalf("install.sh succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
+			}
+			if !strings.Contains(stderr, tc.want) {
+				t.Fatalf("stderr = %q, want containing %q", stderr, tc.want)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+		})
+	}
+}
+
+func TestInstallerBashRejectsUnsupportedPlatform(t *testing.T) {
+	requireBashInstallerTools(t)
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "os", env: map[string]string{"JITGUARD_INSTALL_OS": "plan9"}, want: "unsupported operating system"},
+		{name: "architecture", env: map[string]string{"JITGUARD_INSTALL_OS": "Linux", "JITGUARD_INSTALL_ARCH": "riscv64"}, want: "unsupported architecture"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installDir := filepath.Join(t.TempDir(), "bin")
+			code, stdout, stderr := runBashInstaller(t, "http://127.0.0.1:9", t.TempDir(), installDir, tc.env)
+			if code == 0 || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit=%d stderr=%q, want failure containing %q (stdout=%q)", code, stderr, tc.want, stdout)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+		})
+	}
+}
+
+func TestInstallerBashRejectsInvalidVersion(t *testing.T) {
+	requireBashInstallerTools(t)
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_VERSION": "../escape"}
+	code, stdout, stderr := runBashInstaller(t, "http://127.0.0.1:9", t.TempDir(), installDir, env)
+	if code == 0 || !strings.Contains(stderr, "invalid release version") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q, want invalid version failure", code, stdout, stderr)
+	}
+	assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+}
+
+func TestInstallerBashInFreshContainer(t *testing.T) {
+	if os.Getenv("JITGUARD_TEST_INSTALLER_CONTAINER") != "1" {
+		t.Skip("set JITGUARD_TEST_INSTALLER_CONTAINER=1 in a Docker-enabled job to install in a fresh container")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("fresh container verification runs on Linux")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not available")
+	}
+	f := newInstallerFixture(t).start(t)
+	script := scriptPath(t, "install.sh")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--network", "host",
+		"--volume", script+":/install.sh:ro",
+		"--env", "JITGUARD_INSTALL_BASE_URL="+f.baseURL,
+		"--env", "JITGUARD_INSTALL_NO_PATH_UPDATE=1",
+		"--env", "JITGUARD_INSTALL_VERSION="+f.tag,
+		installerContainerImage,
+		"bash", "-euxo", "pipefail", "-c",
+		"apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg unzip >/dev/null && bash /install.sh --dir /tmp/jitguard-bin >&2 && /tmp/jitguard-bin/jitguard version --json",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("fresh container install timed out: %v\nstdout=%q\nstderr=%s", ctx.Err(), stdout.String(), stderr.String())
+	}
+	if err != nil {
+		t.Fatalf("fresh container install failed: %v\nstdout=%q\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	var body map[string]string
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &body); err != nil {
+		t.Fatalf("fresh container version output = %q: %v\nstderr=%s", stdout.String(), err, stderr.String())
+	}
+	if body["version"] != f.version {
+		t.Fatalf("fresh container version = %q, want %q", body["version"], f.version)
+	}
+}
+
+func lookupPowerShell(t *testing.T) string {
+	t.Helper()
+	if pwsh, err := exec.LookPath("pwsh"); err == nil {
+		return pwsh
+	}
+	if runtime.GOOS == "windows" {
+		if powershell, err := exec.LookPath("powershell"); err == nil {
+			return powershell
+		}
+	}
+	t.Skip("PowerShell not available")
+	return ""
+}
+
+func requireGPGBinary(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("gpg"); err != nil {
 		t.Skip("gpg not available")
 	}
-	pwsh, err := exec.LookPath("pwsh")
-	if err != nil && runtime.GOOS == "windows" {
-		pwsh, err = exec.LookPath("powershell")
-	}
-	if err != nil {
-		t.Skip("PowerShell not available")
-	}
-	base := newInstallerFixture(t)
+}
+
+func runPowerShellInstaller(t *testing.T, pwsh, baseURL, homeDir, installDir string, extraArgs []string, extraEnv map[string]string) (int, string, string) {
+	t.Helper()
 	script := scriptPath(t, "install.ps1")
+	args := []string{"-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+		"-BaseUrl", baseURL, "-InstallDir", installDir}
+	args = append(args, extraArgs...)
+	return runProcess(t, pwsh, installerScriptEnv(baseURL, homeDir, installDir, extraEnv), args...)
+}
 
-	binaryName := "jitguard"
+func TestInstallerPowerShellInstallsVerifiedRelease(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	installDir := filepath.Join(t.TempDir(), "bin")
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, t.TempDir(), installDir, []string{"-NoPathUpdate"}, nil)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, f.binaryName()), f.version)
+	if !strings.Contains(stdout, "Installed jitguard "+f.version) {
+		t.Fatalf("stdout = %q, want installed message", stdout)
+	}
+}
+
+func TestInstallerPowerShellSupportsVersionFlag(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	installDir := filepath.Join(t.TempDir(), "custom-bin")
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, t.TempDir(), installDir, []string{"-Version", "v" + f.version, "-NoPathUpdate"}, nil)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, f.binaryName()), f.version)
+}
+
+func TestInstallerPowerShellUpdatesUnixProfilePath(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		binaryName = "jitguard.exe"
+		t.Skip("Windows PATH updates are covered by the registry test")
 	}
-
-	psEnv := func(f *installerFixture, installDir, homeDir string, extra map[string]string) map[string]string {
-		env := map[string]string{
-			"HOME":                            homeDir,
-			"JITGUARD_INSTALL_BASE_URL":       f.baseURL,
-			"JITGUARD_INSTALL_DIR":            installDir,
-			"JITGUARD_INSTALL_VERSION":        "",
-			"JITGUARD_INSTALL_NO_PATH_UPDATE": "1",
-		}
-		for key, value := range extra {
-			env[key] = value
-		}
-		return env
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/bash"}
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, homeDir, installDir, nil, env)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	psInstall := func(t *testing.T, f *installerFixture, installDir, homeDir string, extraArgs []string, extraEnv map[string]string) (int, string, string) {
-		t.Helper()
-		f.start(t)
-		args := []string{"-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-			"-BaseUrl", f.baseURL, "-InstallDir", installDir}
-		args = append(args, extraArgs...)
-		return runProcess(t, pwsh, psEnv(f, installDir, homeDir, extraEnv), args...)
+	assertProfileAddsDir(t, homeDir, ".profile", installDir)
+	if !strings.Contains(stdout, "~/.profile") {
+		t.Fatalf("stdout = %q, want accurate profile message mentioning ~/.profile", stdout)
 	}
+}
 
-	t.Run("installs latest verified release", func(t *testing.T) {
-		f := base.clone()
-		installDir := filepath.Join(t.TempDir(), "bin")
-		homeDir := t.TempDir()
-		code, stdout, stderr := psInstall(t, f, installDir, homeDir, []string{"-NoPathUpdate"}, nil)
-		if code != 0 {
-			t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+func TestInstallerPowerShellCreatesZshProfileOnFreshHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("zsh profile handling applies to Unix")
+	}
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/zsh"}
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, homeDir, installDir, nil, env)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertProfileAddsDir(t, homeDir, ".zprofile", installDir)
+	for _, absent := range []string{".profile", ".zshrc"} {
+		if _, err := os.Stat(filepath.Join(homeDir, absent)); !os.IsNotExist(err) {
+			t.Fatalf("fresh zsh home unexpectedly created %s (stat err = %v)", absent, err)
 		}
-		assertInstalledVersion(t, filepath.Join(installDir, binaryName), f.version)
-	})
+	}
+	if !strings.Contains(stdout, "~/.zprofile") || strings.Contains(stdout, "~/.profile") {
+		t.Fatalf("stdout = %q, want accurate message mentioning only ~/.zprofile", stdout)
+	}
+}
 
-	t.Run("supports explicit version and updates PATH", func(t *testing.T) {
-		f := base.clone()
-		installDir := filepath.Join(t.TempDir(), "custom-bin")
-		homeDir := t.TempDir()
-		extraArgs := []string{"-Version", "v1.2.3"}
-		extraEnv := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0"}
-		if runtime.GOOS == "windows" {
-			original := getUserPath(t, pwsh)
-			t.Cleanup(func() { restoreUserPath(t, pwsh, original) })
-			code, stdout, stderr := psInstall(t, f, installDir, homeDir, extraArgs, extraEnv)
-			if code != 0 {
-				t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
-			}
-			assertInstalledVersion(t, filepath.Join(installDir, binaryName), "1.2.3")
-			updated := getUserPath(t, pwsh)
-			if updated == nil || !containsPathEntry(*updated, installDir, ";") {
-				t.Fatalf("user PATH %v does not contain %s", updated, installDir)
-			}
-		} else {
-			code, stdout, stderr := psInstall(t, f, installDir, homeDir, extraArgs, extraEnv)
-			if code != 0 {
-				t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
-			}
-			assertInstalledVersion(t, filepath.Join(installDir, binaryName), "1.2.3")
-			profile, err := os.ReadFile(filepath.Join(homeDir, ".profile"))
-			if err != nil {
-				t.Fatalf("read profile: %v", err)
-			}
-			if !strings.Contains(string(profile), "export PATH=\""+installDir+":$PATH\"") {
-				t.Fatalf("profile does not add %s to PATH:\n%s", installDir, profile)
-			}
-		}
-	})
+func TestInstallerPowerShellQuotesInstallDirWithSpaceAndQuote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell profile quoting applies to Unix")
+	}
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin with space's")
+	env := map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0", "SHELL": "/bin/bash"}
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, homeDir, installDir, nil, env)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, f.binaryName()), f.version)
+	assertProfileAddsDir(t, homeDir, ".profile", installDir)
+}
 
-	t.Run("fails closed on verification errors", func(t *testing.T) {
-		for _, tc := range installerFailureCases() {
-			t.Run(tc.name, func(t *testing.T) {
-				f := base.clone()
-				if tc.mutate != nil {
-					tc.mutate(t, f)
-				}
-				installDir := filepath.Join(t.TempDir(), "bin")
-				extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
-				if tc.env != nil {
-					for key, value := range tc.env(f) {
-						extra[key] = value
-					}
-				}
-				code, stdout, stderr := psInstall(t, f, installDir, t.TempDir(), []string{"-Version", f.tag, "-NoPathUpdate"}, extra)
-				if code == 0 {
-					t.Fatalf("install.ps1 succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
-				}
-				if !strings.Contains(stderr, tc.want) {
-					t.Fatalf("stderr = %q, want containing %q", stderr, tc.want)
-				}
-				assertNotInstalled(t, filepath.Join(installDir, binaryName))
-			})
-		}
-	})
+func TestInstallerPowerShellNoPathUpdateLeavesProfilesUntouched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows -NoPathUpdate is covered by install tests")
+	}
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	homeDir := t.TempDir()
+	installDir := filepath.Join(t.TempDir(), "bin")
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, homeDir, installDir, []string{"-NoPathUpdate"}, nil)
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(homeDir, ".profile")); !os.IsNotExist(err) {
+		t.Fatalf("installer wrote .profile despite -NoPathUpdate (stat err = %v)", err)
+	}
+	if !strings.Contains(stdout, "not on your PATH") || !strings.Contains(stdout, "export PATH=") {
+		t.Fatalf("stdout = %q, want PATH note with export snippet", stdout)
+	}
+}
 
-	t.Run("rejects unsupported OS and architecture", func(t *testing.T) {
-		cases := []struct {
-			name string
-			env  map[string]string
-			want string
-		}{
-			{name: "os", env: map[string]string{"JITGUARD_INSTALL_OS": "plan9"}, want: "unsupported operating system"},
-			{name: "architecture", env: map[string]string{"JITGUARD_INSTALL_OS": "Linux", "JITGUARD_INSTALL_ARCH": "riscv64"}, want: "unsupported architecture"},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				f := base.clone()
-				installDir := filepath.Join(t.TempDir(), "bin")
-				code, stdout, stderr := psInstall(t, f, installDir, t.TempDir(), []string{"-Version", f.tag, "-NoPathUpdate"}, tc.env)
-				if code == 0 || !strings.Contains(stderr, tc.want) {
-					t.Fatalf("exit=%d stderr=%q, want failure containing %q (stdout=%q)", code, stderr, tc.want, stdout)
+func TestInstallerPowerShellRejectsUnsafeInstallDir(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	requireGPGBinary(t)
+	cases := map[string]string{
+		"double quote": `bin"quote`,
+		"newline":      "bin\nline",
+		"star":         "bin*glob",
+		"semicolon":    "bin;path",
+	}
+	if runtime.GOOS == "windows" {
+		cases["percent"] = "bin%TEMP%"
+		cases["pipe"] = "bin|pipe"
+	} else {
+		cases["dollar"] = "bin$HOME"
+		cases["backtick"] = "bin`id`"
+		cases["colon"] = "bin:path"
+	}
+	for name, suffix := range cases {
+		t.Run(name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			installDir := filepath.Join(t.TempDir(), suffix)
+			code, stdout, stderr := runPowerShellInstaller(t, pwsh, "http://127.0.0.1:9", homeDir, installDir, []string{"-NoPathUpdate"}, nil)
+			if code == 0 {
+				t.Fatalf("install.ps1 succeeded for unsafe dir %q; stdout=%q stderr=%q", installDir, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "invalid installation directory") {
+				t.Fatalf("stderr = %q, want invalid installation directory", stderr)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+		})
+	}
+}
+
+func TestInstallerPowerShellFailsClosedOnVerificationErrors(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	base := newInstallerFixture(t)
+	for _, tc := range installerFailureCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			f := base.cloneStarted(t)
+			if tc.mutate != nil {
+				tc.mutate(t, f)
+			}
+			installDir := filepath.Join(t.TempDir(), "bin")
+			extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
+			if tc.env != nil {
+				for key, value := range tc.env(f) {
+					extra[key] = value
 				}
-				assertNotInstalled(t, filepath.Join(installDir, binaryName))
-			})
-		}
+			}
+			code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, t.TempDir(), installDir, []string{"-Version", f.tag, "-NoPathUpdate"}, extra)
+			if code == 0 {
+				t.Fatalf("install.ps1 succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
+			}
+			if !strings.Contains(stderr, tc.want) {
+				t.Fatalf("stderr = %q, want containing %q", stderr, tc.want)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, f.binaryName()))
+		})
+	}
+}
+
+func TestInstallerPowerShellRejectsUnsupportedPlatform(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	requireGPGBinary(t)
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "os", env: map[string]string{"JITGUARD_INSTALL_OS": "plan9"}, want: "unsupported operating system"},
+		{name: "architecture", env: map[string]string{"JITGUARD_INSTALL_OS": "Linux", "JITGUARD_INSTALL_ARCH": "riscv64"}, want: "unsupported architecture"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			installDir := filepath.Join(t.TempDir(), "bin")
+			code, stdout, stderr := runPowerShellInstaller(t, pwsh, "http://127.0.0.1:9", t.TempDir(), installDir, []string{"-NoPathUpdate"}, tc.env)
+			if code == 0 || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit=%d stderr=%q, want failure containing %q (stdout=%q)", code, stderr, tc.want, stdout)
+			}
+			assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+		})
+	}
+}
+
+func TestInstallerPowerShellRejectsInvalidVersion(t *testing.T) {
+	pwsh := lookupPowerShell(t)
+	requireGPGBinary(t)
+	installDir := filepath.Join(t.TempDir(), "bin")
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, "http://127.0.0.1:9", t.TempDir(), installDir, []string{"-Version", "../escape", "-NoPathUpdate"}, nil)
+	if code == 0 || !strings.Contains(stderr, "invalid release version") {
+		t.Fatalf("exit=%d stdout=%q stderr=%q, want invalid version failure", code, stdout, stderr)
+	}
+	assertNotInstalled(t, filepath.Join(installDir, "jitguard"))
+}
+
+type userPathRegistration struct {
+	Exists bool
+	Value  *string
+	Kind   string
+}
+
+func runPowerShellScript(t *testing.T, pwsh, script string, env map[string]string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script)
+	cmd.Env = installerEnv(env)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pwsh script failed: %v\n%s", err, output)
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func readUserPathRegistration(t *testing.T, pwsh string) userPathRegistration {
+	t.Helper()
+	script := `$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+if ($null -eq $key) { '{"exists":false}'; exit 0 }
+try {
+  $value = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  $kind = $null
+  if ($null -ne $value) { $kind = $key.GetValueKind('Path').ToString() }
+  [pscustomobject]@{ exists = $true; value = $value; kind = $kind } | ConvertTo-Json -Compress
+} finally { $key.Close() }`
+	output := runPowerShellScript(t, pwsh, script, nil)
+	var raw struct {
+		Exists bool    `json:"exists"`
+		Value  *string `json:"value"`
+		Kind   *string `json:"kind"`
+	}
+	if err := json.Unmarshal([]byte(output), &raw); err != nil {
+		t.Fatalf("decode user PATH registration %q: %v", output, err)
+	}
+	kind := ""
+	if raw.Kind != nil {
+		kind = *raw.Kind
+	}
+	return userPathRegistration{Exists: raw.Exists, Value: raw.Value, Kind: kind}
+}
+
+func writeUserPathRegistration(t *testing.T, pwsh string, registration userPathRegistration) {
+	t.Helper()
+	script := `$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+try {
+  if ($env:JITGUARD_TEST_PATH_NULL -eq '1') {
+    $key.DeleteValue('Path', $false)
+  } else {
+    $key.SetValue('Path', $env:JITGUARD_TEST_PATH_VALUE, [Microsoft.Win32.RegistryValueKind]$env:JITGUARD_TEST_PATH_KIND)
+  }
+} finally { $key.Close() }`
+	env := map[string]string{
+		"JITGUARD_TEST_PATH_NULL":  "0",
+		"JITGUARD_TEST_PATH_VALUE": "",
+		"JITGUARD_TEST_PATH_KIND":  registration.Kind,
+	}
+	if !registration.Exists || registration.Value == nil {
+		env["JITGUARD_TEST_PATH_NULL"] = "1"
+	} else {
+		env["JITGUARD_TEST_PATH_VALUE"] = *registration.Value
+	}
+	runPowerShellScript(t, pwsh, script, env)
+}
+
+func TestInstallerPowerShellPreservesWindowsUserPathRegistryKind(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows user PATH registry value kind applies to Windows")
+	}
+	pwsh := lookupPowerShell(t)
+	f := newInstallerFixture(t).start(t)
+	original := readUserPathRegistration(t, pwsh)
+	t.Cleanup(func() {
+		writeUserPathRegistration(t, pwsh, original)
 	})
+	seedRaw := `%USERPROFILE%\jitguard-test-bin;%LOCALAPPDATA%\Microsoft\WindowsApps`
+	writeUserPathRegistration(t, pwsh, userPathRegistration{Exists: true, Value: &seedRaw, Kind: "ExpandString"})
+
+	installDir := filepath.Join(t.TempDir(), "bin")
+	code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, t.TempDir(), installDir, []string{"-Version", f.tag}, map[string]string{"JITGUARD_INSTALL_NO_PATH_UPDATE": "0"})
+	if code != 0 {
+		t.Fatalf("install.ps1 exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	assertInstalledVersion(t, filepath.Join(installDir, f.binaryName()), f.version)
+	updated := readUserPathRegistration(t, pwsh)
+	if !updated.Exists || updated.Value == nil {
+		t.Fatalf("user PATH registration missing after install")
+	}
+	if updated.Kind != "ExpandString" {
+		t.Fatalf("user PATH kind = %q, want ExpandString", updated.Kind)
+	}
+	if !strings.Contains(*updated.Value, `%USERPROFILE%\jitguard-test-bin`) {
+		t.Fatalf("user PATH lost REG_EXPAND_SZ token: %q", *updated.Value)
+	}
+	if !containsPathEntry(*updated.Value, installDir, ";") {
+		t.Fatalf("user PATH %q does not contain %s", *updated.Value, installDir)
+	}
 }
 
 func containsPathEntry(pathValue, dir, separator string) bool {
@@ -708,36 +1093,4 @@ func containsPathEntry(pathValue, dir, separator string) bool {
 		}
 	}
 	return false
-}
-
-func getUserPath(t *testing.T, pwsh string) *string {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), pwsh, "-NoLogo", "-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path','User') | ConvertTo-Json -Compress")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("get user PATH: %v\n%s", err, output)
-	}
-	var value *string
-	if err := json.Unmarshal(bytes.TrimSpace(output), &value); err != nil {
-		t.Fatalf("decode user PATH %q: %v", output, err)
-	}
-	return value
-}
-
-func restoreUserPath(t *testing.T, pwsh string, value *string) {
-	t.Helper()
-	script := `if ($env:JITGUARD_RESTORE_PATH_NULL -eq '1') { [Environment]::SetEnvironmentVariable('Path', $null, 'User') } else { [Environment]::SetEnvironmentVariable('Path', $env:JITGUARD_RESTORE_PATH, 'User') }`
-	env := map[string]string{"JITGUARD_RESTORE_PATH_NULL": "0", "JITGUARD_RESTORE_PATH": ""}
-	if value == nil {
-		env["JITGUARD_RESTORE_PATH_NULL"] = "1"
-	} else {
-		env["JITGUARD_RESTORE_PATH"] = *value
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script)
-	cmd.Env = installerEnv(env)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Errorf("restore user PATH: %v\n%s", err, output)
-	}
 }

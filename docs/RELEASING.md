@@ -74,9 +74,10 @@ Procedure for later releases in the monorepo (outside this repository):
    `jitguard_<version>_<os>_<arch>.zip`, writes
    `jitguard_<version>_SHA256SUMS`, and signs the checksum file with the SSM
    GPG key to `jitguard_<version>_SHA256SUMS.sig`.
-3. `scripts/publish-release.sh` verifies the generated signature, exports the
-   public key to `dist/jitguard-cli-signing-key.asc` and renders the tap
-   formula to `dist/jitguard.rb` from `SHA256SUMS` using
+3. `scripts/publish-release.sh` verifies the generated signature against
+   `GPG_FINGERPRINT` (fail closed unless exactly one `VALIDSIG` matches),
+   exports the public key to `dist/jitguard-cli-signing-key.asc` and renders
+   the tap formula to `dist/jitguard.rb` from `SHA256SUMS` using
    `cmd/homebrew-formula` (`internal/homebrew`).
 4. **@semantic-release/github** publishes the GitHub Release and uploads the
    six archives, `SHA256SUMS`, `.sig`, public key, formula and both installer
@@ -86,9 +87,19 @@ Procedure for later releases in the monorepo (outside this repository):
 6. **Homebrew tap** (when `HOMEBREW_TAP_ENABLED` is `true`):
    `scripts/publish-homebrew.sh` commits `Formula/jitguard.rb` to
    `JITGuard/homebrew-tap` on stable releases.
+7. **Post-release verification** (`.github/workflows/release.yml`
+   `verify-release` job): downloads every published release asset with `gh
+   release download`, verifies the GPG signature and archive checksums with
+   `scripts/verify-release-assets.sh`, then starts a fresh Ubuntu 24.04
+   container (pinned image digest) and runs the published `install.sh` from
+   that release, asserting `jitguard version --json` reports the released
+   version.
 
 The release workflow shreds the temporary private key and passphrase files in
-an `always()` step.
+an `always()` step. The `JITGuard/homebrew-tap` repository,
+`HOMEBREW_TAP_GITHUB_TOKEN` secret and `HOMEBREW_TAP_ENABLED` variable remain
+maintainer-created external prerequisites; until they exist, the release
+pipeline skips only the tap publish step.
 
 ## Verification
 
@@ -106,12 +117,17 @@ Installer and distribution checks:
 
 ```sh
 # Bash and PowerShell installers against a local fake release server with a real
-# temporary GPG key and compiled fixture binary (PowerShell runs when pwsh exists;
-# the Windows CI job installs GnuPG and runs TestInstallerPowerShell).
-go test . -run TestInstaller -count=1 -v
+# temporary GPG key and compiled fixture binary (PowerShell runs when pwsh or
+# powershell exists; the Windows CI job installs pinned GnuPG and runs the
+# PowerShell installer tests).
+go test . -run 'TestInstaller(Bash|PowerShell)' -count=1 -v
 
-# Homebrew formula publish script against a temporary bare tap repository.
-go test . -run TestPublishHomebrewScript -count=1 -v
+# Bash installer in a fresh pinned Ubuntu container against a local fixture
+# release; CI runs this in the installer-container job.
+JITGUARD_TEST_INSTALLER_CONTAINER=1 go test . -run TestInstallerBashInFreshContainer -count=1 -v
+
+# Release asset verification, publish script and signature binding tests.
+go test . -run 'TestVerifyReleaseAssets|TestReleaseCommon|TestPublishHomebrewScript' -count=1 -v
 
 # Render and install the Homebrew formula with Homebrew (CI runs this on macOS
 # and Linux; requires brew on PATH).
@@ -124,12 +140,11 @@ goreleaser release --snapshot --clean --skip=sign
 # Release tooling scripts and initial-version plugin tests.
 npm ci --ignore-scripts
 npm test
-bash -n scripts/install.sh scripts/publish-release.sh scripts/publish-homebrew.sh
+bash -n scripts/install.sh scripts/publish-release.sh scripts/publish-homebrew.sh scripts/release-common.sh scripts/verify-release-assets.sh
 ```
 
 To validate GPG signing locally without publishing, import a temporary test key
-and run a snapshot with `GPG_FINGERPRINT` and `GPG_PASSPHRASE_FILE` set (as in
-the manual #661 verification), then:
+and run a snapshot with `GPG_FINGERPRINT` and `GPG_PASSPHRASE_FILE` set, then:
 
 ```sh
 gpg --verify dist/jitguard_<version>_SHA256SUMS.sig dist/jitguard_<version>_SHA256SUMS
@@ -138,10 +153,22 @@ gpg --verify dist/jitguard_<version>_SHA256SUMS.sig dist/jitguard_<version>_SHA2
 To verify published release assets or install in a fresh Linux container:
 
 ```sh
-curl -fsSLo install.sh https://raw.githubusercontent.com/JITGuard/jitguard-cli/v0.1.0/scripts/install.sh
-less install.sh
-bash install.sh --version v0.1.0
-jitguard version
+# Download and verify the actual release assets (signature, checksums, all archives).
+gh release download v0.1.0 --repo JITGuard/jitguard-cli --dir /tmp/jitguard-release
+bash scripts/verify-release-assets.sh v0.1.0 /tmp/jitguard-release
+
+# Or install the released installer in a fresh pinned Ubuntu container.
+docker run --rm \
+  ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 \
+  bash -euxo pipefail -c '
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg unzip >/dev/null
+    curl -fsSLo /tmp/install.sh https://raw.githubusercontent.com/JITGuard/jitguard-cli/v0.1.0/scripts/install.sh
+    bash /tmp/install.sh --version v0.1.0
+    jitguard version --json
+  '
+
+# Attestation verification for a downloaded archive.
 gh attestation verify jitguard_0.1.0_linux_amd64.zip --repo JITGuard/jitguard-cli
 ```
 

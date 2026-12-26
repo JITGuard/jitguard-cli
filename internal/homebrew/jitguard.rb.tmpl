@@ -9,25 +9,21 @@ class Jitguard < Formula
   license "MPL-2.0"
 
   on_macos do
-    if Hardware::CPU.intel?
-      url "{{ .BaseURL }}/v{{ .Version }}/jitguard_{{ .Version }}_darwin_amd64.zip"
-      sha256 "{{ .DarwinAmd64 }}"
+    {{- range .DarwinArchives }}
+    if {{ .CPUCheck }}
+      url "{{ .URL }}"
+      sha256 "{{ .SHA256 }}"
     end
-    if Hardware::CPU.arm?
-      url "{{ .BaseURL }}/v{{ .Version }}/jitguard_{{ .Version }}_darwin_arm64.zip"
-      sha256 "{{ .DarwinArm64 }}"
-    end
+    {{- end }}
   end
 
   on_linux do
-    if Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
-      url "{{ .BaseURL }}/v{{ .Version }}/jitguard_{{ .Version }}_linux_amd64.zip"
-      sha256 "{{ .LinuxAmd64 }}"
+    {{- range .LinuxArchives }}
+    if {{ .CPUCheck }}
+      url "{{ .URL }}"
+      sha256 "{{ .SHA256 }}"
     end
-    if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
-      url "{{ .BaseURL }}/v{{ .Version }}/jitguard_{{ .Version }}_linux_arm64.zip"
-      sha256 "{{ .LinuxArm64 }}"
-    end
+    {{- end }}
   end
 
   def install
