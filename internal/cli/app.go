@@ -106,6 +106,8 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(logoutCommand())
+	app.register(devicesCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -231,7 +233,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.Flags != nil {
 		command.Flags(cmdFlags)
 	}
-	if err := cmdFlags.Parse(rest[1:]); err != nil {
+	positionals, err := parseCommandFlags(cmdFlags, rest[1:])
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
 			return exitcode.OK
@@ -246,11 +249,38 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
-	inv := &Invocation{App: a, Output: out, Global: &globals, Args: cmdFlags.Args()}
+	inv := &Invocation{App: a, Output: out, Global: &globals, Args: positionals}
 	if err := command.Run(ctx, inv); err != nil {
 		return a.handleCommandError(out, command, err)
 	}
 	return exitcode.OK
+}
+
+// parseCommandFlags parses command flags even when they follow positional arguments.
+func parseCommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	for i, arg := range args {
+		if arg == "--" {
+			positionals, err := parseCommandFlags(fs, args[:i])
+			if err != nil {
+				return nil, err
+			}
+			return append(positionals, args[i+1:]...), nil
+		}
+	}
+	var positionals []string
+	remaining := args
+	for len(remaining) > 0 {
+		if err := fs.Parse(remaining); err != nil {
+			return nil, err
+		}
+		parsed := fs.Args()
+		if len(parsed) == 0 {
+			break
+		}
+		positionals = append(positionals, parsed[0])
+		remaining = parsed[1:]
+	}
+	return positionals, nil
 }
 
 func (a *App) handleRootError(err error) int {

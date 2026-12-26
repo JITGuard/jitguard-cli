@@ -329,7 +329,8 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 		}
 	}
 
-	if response.StatusCode == http.StatusUnauthorized && opts.authenticated && !opts.retried && c.tokens != nil {
+	authRejected := response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden
+	if authRejected && opts.authenticated && !opts.retried && c.tokens != nil {
 		if err := c.tokens.Refresh(ctx); err != nil {
 			return sessionEndingError(err)
 		}
@@ -338,11 +339,15 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	}
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &APIError{
+		apiErr := &APIError{
 			StatusCode: response.StatusCode,
 			Problem:    parseProblem(responseBody),
 			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
 		}
+		if authRejected && opts.authenticated {
+			return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
+		}
+		return apiErr
 	}
 
 	if out != nil {
@@ -370,10 +375,14 @@ func sessionEndingError(err error) error {
 		return err
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
+	if errors.As(err, &apiErr) && (isSessionEndingErrorCode(apiErr.ErrorCode()) || isSessionEndingStatus(apiErr.StatusCode)) {
 		return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
 	}
 	return err
+}
+
+func isSessionEndingStatus(status int) bool {
+	return status >= 400 && status < 500 && status != http.StatusTooManyRequests && status != http.StatusRequestTimeout
 }
 
 func (c *Client) warnIfNewer(header http.Header) {
