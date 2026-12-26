@@ -129,6 +129,10 @@ func New(deps Deps) *App {
 	app.register(requestCommand())
 	app.register(logoutCommand())
 	app.register(devicesCommand())
+	app.register(statusCommand())
+	app.register(showCommand())
+	app.register(watchCommand())
+	app.register(historyCommand())
 	app.register(extendCommand())
 	app.register(endCommand())
 	app.register(approvalsCommand())
@@ -173,6 +177,9 @@ type UsageError struct {
 }
 
 func (e *UsageError) Error() string { return e.Message }
+
+// now returns the injected clock for deterministic output.
+func (inv *Invocation) now() time.Time { return inv.App.deps.Now() }
 
 // Endpoint resolves --endpoint, then JITGUARD_ENDPOINT, then production.
 func (inv *Invocation) Endpoint() string {

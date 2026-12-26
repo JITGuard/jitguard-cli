@@ -31,7 +31,12 @@ func identityFromDetail(detail *api.RequestDetail) requestIdentity {
 	if detail == nil {
 		return requestIdentity{}
 	}
-	return detail.AccountPermissionSet
+	return requestIdentity{
+		AccountID:         detail.AccountID,
+		AccountName:       detail.AccountName,
+		PermissionSetArn:  detail.PermissionSetARN,
+		PermissionSetName: detail.PermissionSetName,
+	}
 }
 
 func identityWithFallback(identity, fallback requestIdentity) requestIdentity {
@@ -122,7 +127,7 @@ func (r *requestResolver) active(ctx context.Context) ([]api.RequestSummary, err
 	if r.client == nil {
 		return nil, nil
 	}
-	page, err := r.client.ListRequests(ctx, api.RequestStatusActive, 100)
+	page, err := r.client.ListRequests(ctx, api.ListRequestsOptions{Status: api.RequestStatusActive, Limit: 100})
 	if err != nil {
 		r.activeErr = fmt.Errorf("could not check active promotions: %w", err)
 		return nil, r.activeErr

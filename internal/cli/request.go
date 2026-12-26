@@ -495,8 +495,8 @@ func renderRequestOutcome(inv *Invocation, option api.RequestOption, input api.C
 		inv.Output.Human("Account: %s (%s)\n", outcome.AccountName, outcome.AccountID)
 		inv.Output.Human("Permission set: %s\n", outcome.PermissionSetName)
 		if outcome.Promotion != nil {
-			if strings.TrimSpace(outcome.Promotion.ExpiresAt) != "" {
-				inv.Output.Human("Promotion %s is %s; expires %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status, outcome.Promotion.ExpiresAt)
+			if outcome.Promotion.ExpiresAt != nil && !outcome.Promotion.ExpiresAt.IsZero() {
+				inv.Output.Human("Promotion %s is %s; expires %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status, outcome.Promotion.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000Z"))
 			} else {
 				inv.Output.Human("Promotion %s is %s.\n", outcome.Promotion.PromotionID, outcome.Promotion.Status)
 			}

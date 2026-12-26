@@ -18,22 +18,26 @@ import (
 	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 	"github.com/JITGuard/jitguard-cli/internal/tui"
 )
 
 const (
-	requestAccountID          = "267047063437"
-	requestAccountName        = "the_wilmotts"
-	requestPSARN              = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
-	requestPSName             = "JitGuard-Admin"
-	requestViewerPSARN        = "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer"
-	requestViewerPSName       = "JitGuard-Viewer"
-	requestAccessID           = "AR#01J8ZINTERACTION00000001"
-	requestMaxDuration        = 172800
-	requestListFailedCode     = api.ErrorCode("list_failed")
-	requestRequestedAt        = "2026-12-01T10:00:00.000Z"
-	requestUpdatedAt          = "2026-12-01T10:00:05.000Z"
-	requestPromotionExpiresAt = "2026-12-01T12:00:05.000Z"
+	requestAccountID      = "267047063437"
+	requestAccountName    = "the_wilmotts"
+	requestPSARN          = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
+	requestPSName         = "JitGuard-Admin"
+	requestViewerPSARN    = "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer"
+	requestViewerPSName   = "JitGuard-Viewer"
+	requestAccessID       = "AR#01J8ZINTERACTION00000001"
+	requestMaxDuration    = 172800
+	requestListFailedCode = api.ErrorCode("list_failed")
+)
+
+var (
+	requestRequestedAt        = testutil.MustTime("2026-12-01T10:00:00Z")
+	requestUpdatedAt          = testutil.MustTime("2026-12-01T10:00:05Z")
+	requestPromotionExpiresAt = testutil.MustTime("2026-12-01T12:00:05Z")
 )
 
 type createCall struct {
@@ -96,47 +100,43 @@ func requestDetail(id string, displayState api.RequestDisplayState) api.RequestD
 			PromotionID: "promo-1",
 			Status:      api.RequestStatusActive,
 			StartedAt:   requestUpdatedAt,
-			ExpiresAt:   requestPromotionExpiresAt,
+			ExpiresAt:   &requestPromotionExpiresAt,
 		}
 	}
 	return api.RequestDetail{
 		RequestSummary: api.RequestSummary{
-			AccessRequestID: id,
-			RequesterEmail:  "cli-user@test.com",
-			PromotedEmail:   "cli-user@test.com",
-			AccountPermissionSet: api.AccountPermissionSet{
-				AccountID:         requestAccountID,
-				AccountName:       requestAccountName,
-				PermissionSetArn:  requestPSARN,
-				PermissionSetName: requestPSName,
-			},
-			RequestedAt:     requestRequestedAt,
-			DurationSeconds: 7200,
-			Reason:          "incident response",
-			State:           state,
-			DisplayState:    displayState,
-			Promotion:       promotion,
+			AccessRequestID:   id,
+			RequesterEmail:    "cli-user@test.com",
+			PromotedEmail:     "cli-user@test.com",
+			AccountID:         requestAccountID,
+			AccountName:       requestAccountName,
+			PermissionSetARN:  requestPSARN,
+			PermissionSetName: requestPSName,
+			RequestedAt:       requestRequestedAt,
+			DurationSeconds:   7200,
+			Reason:            "incident response",
+			State:             state,
+			DisplayState:      displayState,
+			Promotion:         promotion,
 		},
 		UpdatedAt: requestUpdatedAt,
 	}
 }
 
-func activeSummary(id string) api.RequestSummary {
+func activeRequestSummary(id string) api.RequestSummary {
 	return api.RequestSummary{
-		AccessRequestID: id,
-		RequesterEmail:  "cli-user@test.com",
-		PromotedEmail:   "cli-user@test.com",
-		AccountPermissionSet: api.AccountPermissionSet{
-			AccountID:         requestAccountID,
-			AccountName:       requestAccountName,
-			PermissionSetArn:  requestPSARN,
-			PermissionSetName: requestPSName,
-		},
-		RequestedAt:     requestRequestedAt,
-		DurationSeconds: 7200,
-		Reason:          "incident response",
-		State:           "approved",
-		DisplayState:    api.DisplayStateGranted,
+		AccessRequestID:   id,
+		RequesterEmail:    "cli-user@test.com",
+		PromotedEmail:     "cli-user@test.com",
+		AccountID:         requestAccountID,
+		AccountName:       requestAccountName,
+		PermissionSetARN:  requestPSARN,
+		PermissionSetName: requestPSName,
+		RequestedAt:       requestRequestedAt,
+		DurationSeconds:   7200,
+		Reason:            "incident response",
+		State:             "approved",
+		DisplayState:      api.DisplayStateGranted,
 		Promotion: &api.RequestPromotion{
 			PromotionID: "promo-active",
 			Status:      api.RequestStatusActive,
@@ -474,7 +474,7 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 		viewer.PermissionSetARN = requestViewerPSARN
 		viewer.PermissionSetName = requestViewerPSName
 		fixture.options = []api.RequestOption{viewer}
-		fixture.activeItems = []api.RequestSummary{activeSummary("AR#active1")}
+		fixture.activeItems = []api.RequestSummary{activeRequestSummary("AR#active1")}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
 		if code == 0 {
@@ -634,16 +634,13 @@ func TestRequestReservedSubcommandsTakePrecedenceOverShorthand(t *testing.T) {
 	t.Run("reserved command wins", func(t *testing.T) {
 		fixture := newRequestAPI()
 		h := newRequestHarness(t, fixture)
-		code := h.run("status", "--endpoint", h.server.URL)
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+		code := h.run("version")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 		}
 		_, _, optionCalls, _, _ := fixture.snapshot()
 		if optionCalls != 0 {
 			t.Fatalf("reserved subcommand treated as shorthand for an account")
-		}
-		if !strings.Contains(h.stderr.String(), "unknown command") {
-			t.Fatalf("stderr = %q, want unknown command", h.stderr.String())
 		}
 	})
 
@@ -1612,7 +1609,7 @@ func TestRequestJSONModeRefusesWizard(t *testing.T) {
 func TestRequestAlreadyActiveAccountWithNoEligibleOptions(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.options = []api.RequestOption{}
-	fixture.activeItems = []api.RequestSummary{activeSummary("AR#active-only")}
+	fixture.activeItems = []api.RequestSummary{activeRequestSummary("AR#active-only")}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
 	if code != 1 {

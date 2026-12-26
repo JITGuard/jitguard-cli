@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
 type capturedRequest struct {
@@ -65,28 +66,19 @@ func acceptedResponse() api.ActionAcceptedResponse {
 }
 
 func requestSummary(promotionID, accountName, permissionSetName, status, expiresAt string) api.RequestSummary {
-	return api.RequestSummary{
-		AccessRequestID: "AR#" + promotionID,
-		RequesterEmail:  "ada@example.com",
-		PromotedEmail:   "ada@example.com",
-		AccountPermissionSet: api.AccountPermissionSet{
-			AccountID:         "267047063437",
-			AccountName:       accountName,
-			PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-" + permissionSetName,
-			PermissionSetName: permissionSetName,
-		},
-		RequestedAt:     "2026-12-01T09:00:00.000Z",
-		DurationSeconds: 3600,
-		Reason:          "incident",
-		State:           "approved",
-		DisplayState:    "granted",
-		Promotion: &api.RequestPromotion{
-			PromotionID: promotionID,
-			Status:      status,
-			StartedAt:   "2026-12-01T09:00:05.000Z",
-			ExpiresAt:   expiresAt,
-		},
+	opts := []testutil.SummaryOption{
+		testutil.WithAccount("267047063437", accountName),
+		testutil.WithPermissionSet("arn:aws:sso:::permissionSet/ssoins-itest/ps-"+permissionSetName, permissionSetName),
+		testutil.WithDurationSeconds(3600),
+		testutil.WithReason("incident"),
 	}
+	promotionOpts := []testutil.PromotionOption{}
+	if expiresAt != "" {
+		promotionOpts = append(promotionOpts, testutil.WithPromotionExpiresAt(testutil.MustTime(expiresAt)))
+	}
+	promotion := testutil.Promotion(promotionID, status, testutil.MustTime("2026-12-01T09:00:05Z"), promotionOpts...)
+	opts = append(opts, testutil.WithPromotion(promotion))
+	return testutil.Summary("AR#"+promotionID, "granted", testutil.MustTime("2026-12-01T09:00:00Z"), opts...)
 }
 
 func TestExtendPromotionClientRequest(t *testing.T) {
@@ -261,23 +253,15 @@ func TestListActivePromotionsClientFollowsPagesAndFiltersActive(t *testing.T) {
 	pageOneItems := []api.RequestSummary{
 		requestSummary("promo-1", "dev", "Admin", "active", "2026-12-01T11:00:00.000Z"),
 		requestSummary("promo-9", "old", "Old", "completed", ""),
-		{
-			AccessRequestID: "AR#pending",
-			RequesterEmail:  "ada@example.com",
-			PromotedEmail:   "ada@example.com",
-			AccountPermissionSet: api.AccountPermissionSet{
-				AccountID:         "444",
-				AccountName:       "none",
-				PermissionSetArn:  "arn:ps-none",
-				PermissionSetName: "None",
-			},
-			RequestedAt:     "2026-12-01T09:00:00.000Z",
-			DurationSeconds: 3600,
-			Reason:          "incident",
-			State:           "pending_approval",
-			DisplayState:    "pending_approval",
-			Promotion:       nil,
-		},
+		testutil.Summary(
+			"AR#pending",
+			"pending_approval",
+			testutil.MustTime("2026-12-01T09:00:00Z"),
+			testutil.WithAccount("444", "none"),
+			testutil.WithPermissionSet("arn:ps-none", "None"),
+			testutil.WithDurationSeconds(3600),
+			testutil.WithReason("incident"),
+		),
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capture.capture(r)

@@ -15,6 +15,7 @@ import (
 	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
 func seedSession(t *testing.T, h *harness) {
@@ -153,39 +154,34 @@ func assertSameKeyAndBody(t *testing.T, requests []recordedRequest, wantKey, wan
 }
 
 func activePromotionItem(promotionID, accountName, permissionSetName, expiresAt string) api.RequestSummary {
-	return api.RequestSummary{
-		AccessRequestID: "AR#" + promotionID,
-		RequesterEmail:  "ada@example.com",
-		PromotedEmail:   "ada@example.com",
-		AccountPermissionSet: api.AccountPermissionSet{
-			AccountID:         "267047063437",
-			AccountName:       accountName,
-			PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-" + permissionSetName,
-			PermissionSetName: permissionSetName,
-		},
-		RequestedAt:     "2026-12-01T09:00:00.000Z",
-		DurationSeconds: 3600,
-		Reason:          "incident",
-		State:           "approved",
-		DisplayState:    "granted",
-		Promotion: &api.RequestPromotion{
-			PromotionID: promotionID,
-			Status:      "active",
-			StartedAt:   "2026-12-01T09:00:05.000Z",
-			ExpiresAt:   expiresAt,
-		},
-	}
+	promotion := testutil.Promotion(
+		promotionID,
+		"active",
+		testutil.MustTime("2026-12-01T09:00:05Z"),
+		testutil.WithPromotionExpiresAt(testutil.MustTime(expiresAt)),
+	)
+	return testutil.Summary(
+		"AR#"+promotionID,
+		"granted",
+		testutil.MustTime("2026-12-01T09:00:00Z"),
+		testutil.WithAccount("267047063437", accountName),
+		testutil.WithPermissionSet("arn:aws:sso:::permissionSet/ssoins-itest/ps-"+permissionSetName, permissionSetName),
+		testutil.WithDurationSeconds(3600),
+		testutil.WithReason("incident"),
+		testutil.WithPromotion(promotion),
+	)
 }
 
 func completedPromotionItem(promotionID string) api.RequestSummary {
 	item := activePromotionItem(promotionID, "old-account", "ReadOnly", "2026-11-01T09:00:00.000Z")
-	item.Promotion = &api.RequestPromotion{
-		PromotionID: promotionID,
-		Status:      "completed",
-		StartedAt:   "2026-10-01T09:00:00.000Z",
-		ExpiresAt:   "2026-10-01T10:00:00.000Z",
-		EndedAt:     "2026-10-01T09:30:00.000Z",
-	}
+	promotion := testutil.Promotion(
+		promotionID,
+		"completed",
+		testutil.MustTime("2026-10-01T09:00:00Z"),
+		testutil.WithPromotionExpiresAt(testutil.MustTime("2026-10-01T10:00:00Z")),
+		testutil.WithPromotionEndedAt(testutil.MustTime("2026-10-01T09:30:00Z")),
+	)
+	item.Promotion = &promotion
 	return item
 }
 

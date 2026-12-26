@@ -59,6 +59,42 @@ jitguard login --endpoint https://dev.app.jitguard.com
 JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 ```
 
+## See your access
+
+```sh
+jitguard status
+jitguard show AR#01J8ZINTERACTION00000001
+jitguard watch AR#01J8ZINTERACTION00000001
+jitguard history [--all]
+```
+
+- `status` lists your Access requests waiting on approval (id, account,
+  permission set, waiting since, approval expiry and "waiting on approval")
+  followed by your active Promotions (account, permission set, remaining time
+  and expiry). The pending approval expiry comes from `approvalExpiresAt` (the
+  linked pending Approval record's own expiry); when the server omits it the
+  CLI shows `unknown`.
+- `show <id>` prints one Access request across its lifecycle with the same
+  `accessRequestId`: checking, pending approval, approved, granted, or ended,
+  including the approval expiry while pending approval (or `unknown` when not
+  yet reported), Promotion status, expiry and reason code when terminal.
+- `watch <id>` long-polls `GET /api/v1/cli/requests/{accessRequestId}` with
+  `waitSeconds=20` until a terminal display state, printing a view only when
+  the state or detail changes (and re-issuing the wait when it elapses on an
+  unchanged or intermediate view). Ctrl-C stops watching immediately without
+  cancelling or mutating the request and exits with the conventional interrupt
+  code `130`.
+- `history` lists terminal outcomes newest first — denied, rejected, expired
+  and failed Access requests plus ended (completed or cancelled) Promotions —
+  with reason codes. It follows server pagination (`nextCursor`) to show the
+  recent terminal outcomes; `history --all` fetches every page.
+
+All four commands support `--json` on stdout while warnings and errors stay on
+stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
+`show` returns the request detail, `watch` writes one JSON request view per
+changed view, and `history` returns `{"items":[],"nextCursor":null}`. Unknown
+or foreign ids print a generic `access request <id> was not found` error and
+exit code `1`.
 ## Request access
 
 Run `jitguard` in a terminal to open the request wizard
@@ -187,8 +223,8 @@ instruction and exits with code `4`.
 `--json` writes machine-readable JSON to stdout, keeping warnings and errors on
 stderr so stdout stays clean. `login` and `logout` emit newline-delimited
 events (`logged_in`, `logged_out`), `devices` writes `{"sessions": [...]}` and
-`devices revoke` emits a `session_revoked` event; request commands write one
-outcome object.
+`devices revoke` emits a `session_revoked` event; `watch` writes one JSON
+request view per changed view; request commands write one outcome object.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -200,10 +236,13 @@ outcome object.
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
 Commands currently available: `login`, `request` (and the positional
-shorthand), `logout`, `devices`, `extend`, `end`, `approvals`, `approve`,
-`deny`, `version` and `help`. Status, watch, history and remaining commands
-ship in follow-up tickets on the same shared client, endpoint, output,
-exit-code and credential-store plumbing.
+shorthand), `logout`, `devices`, `status`, `show`, `watch`, `history`,
+`extend`, `end`, `approvals`, `approve`, `deny`, `version` and `help`.
+Remaining commands ship in follow-up tickets on the same shared client,
+endpoint, output, exit-code and credential-store plumbing.
+
+Flags may appear before or after positional arguments (for example
+`jitguard show AR#... --json`).
 
 ## Releasing
 
