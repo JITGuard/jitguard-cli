@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -345,7 +346,15 @@ func assertInstalledVersion(t *testing.T, binaryPath, wantVersion string) {
 
 func assertNotInstalled(t *testing.T, binaryPath string) {
 	t.Helper()
-	if _, err := os.Stat(binaryPath); !os.IsNotExist(err) {
+	_, err := os.Stat(binaryPath)
+	if err == nil {
+		t.Fatalf("binary %s should not exist after failed install", binaryPath)
+	}
+	if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(123)) {
+		// ERROR_INVALID_NAME: the rejected path itself cannot exist.
+		return
+	}
+	if !os.IsNotExist(err) {
 		t.Fatalf("binary %s should not exist after failed install (stat err = %v)", binaryPath, err)
 	}
 }
@@ -918,6 +927,11 @@ func runPowerShellScript(t *testing.T, pwsh, script string, env map[string]strin
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	return runPowerShellScriptWithContext(ctx, t, pwsh, script, env)
+}
+
+func runPowerShellScriptWithContext(ctx context.Context, t *testing.T, pwsh, script string, env map[string]string) string {
+	t.Helper()
 	cmd := exec.CommandContext(ctx, pwsh, "-NoLogo", "-NoProfile", "-Command", script)
 	cmd.Env = installerEnv(env)
 	output, err := cmd.CombinedOutput()
@@ -973,7 +987,9 @@ try {
 	} else {
 		env["JITGUARD_TEST_PATH_VALUE"] = *registration.Value
 	}
-	runPowerShellScript(t, pwsh, script, env)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	runPowerShellScriptWithContext(ctx, t, pwsh, script, env)
 }
 
 func TestInstallerPowerShellPreservesWindowsUserPathRegistryKind(t *testing.T) {
