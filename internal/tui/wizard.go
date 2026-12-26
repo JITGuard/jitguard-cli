@@ -8,41 +8,10 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/duration"
+	"github.com/JITGuard/jitguard-cli/internal/requestopts"
 )
-
-// Option is one eligible account and permission-set pair offered by the API.
-type Option struct {
-	AccountID          string
-	AccountName        string
-	PermissionSetARN   string
-	PermissionSetName  string
-	MaxDurationSeconds int
-	ReasonRequired     bool
-}
-
-// Prefill carries values already supplied on the command line into the wizard.
-type Prefill struct {
-	AccountID        string
-	PermissionSetARN string
-	DurationSeconds  int
-	Reason           string
-}
-
-// Selection is the completed wizard result submitted to the API.
-type Selection struct {
-	AccountID         string
-	AccountName       string
-	PermissionSetARN  string
-	PermissionSetName string
-	DurationSeconds   int
-	Reason            string
-}
-
-type accountChoice struct {
-	id   string
-	name string
-}
 
 var stepLabels = [...]string{"", "Account", "Permission set", "Duration", "Reason"}
 
@@ -50,32 +19,30 @@ const stepCount = 4
 
 // Model is the bubbletea model for the account -> permission set -> duration -> reason wizard.
 type Model struct {
-	options  []Option
-	accounts []accountChoice
+	options  []api.RequestOption
+	accounts []requestopts.Account
 
 	step            int
 	cursor          int
-	account         *accountChoice
-	permission      *Option
-	permissionSets  []Option
+	account         *requestopts.Account
+	permission      *api.RequestOption
+	permissionSets  []api.RequestOption
 	durationSeconds int
 	durationInput   textinput.Model
 	reasonInput     textinput.Model
 	notice          string
-	prefillReason   string
 	done            bool
 	cancelled       bool
-	selection       Selection
+	selection       api.CreateRequestInput
 }
 
 // New builds the wizard model from eligible options and command-line prefills.
-func New(options []Option, prefill Prefill) *Model {
+func New(options []api.RequestOption, prefill api.CreateRequestInput) *Model {
 	m := &Model{
-		options:       append([]Option(nil), options...),
-		step:          1,
-		prefillReason: prefill.Reason,
+		options: append([]api.RequestOption(nil), options...),
+		step:    1,
 	}
-	m.accounts = uniqueAccounts(m.options)
+	m.accounts = requestopts.Accounts(m.options)
 
 	m.durationInput = textinput.New()
 	m.durationInput.Prompt = "> "
@@ -95,18 +62,13 @@ func New(options []Option, prefill Prefill) *Model {
 			choice := m.accounts[index]
 			m.account = &choice
 			m.cursor = 0
-			m.permissionSets = permissionSetsFor(m.options, choice.id)
+			m.permissionSets = requestopts.PermissionSets(m.options, choice.ID)
 			m.step = 2
 			if prefill.PermissionSetARN != "" {
 				if index := optionIndex(m.permissionSets, prefill.PermissionSetARN); index >= 0 {
 					option := m.permissionSets[index]
 					m.permission = &option
 					m.step = 3
-					if prefill.DurationSeconds > 0 {
-						m.durationSeconds = prefill.DurationSeconds
-						m.durationInput.SetValue(duration.Format(prefill.DurationSeconds))
-						m.step = 4
-					}
 				}
 			}
 		}
@@ -119,9 +81,9 @@ func New(options []Option, prefill Prefill) *Model {
 func (m *Model) Init() tea.Cmd { return nil }
 
 // Done reports whether the wizard completed and returns the selection.
-func (m *Model) Done() (Selection, bool) {
+func (m *Model) Done() (api.CreateRequestInput, bool) {
 	if !m.done {
-		return Selection{}, false
+		return api.CreateRequestInput{}, false
 	}
 	return m.selection, true
 }
@@ -187,7 +149,7 @@ func (m *Model) updatePicker(key tea.KeyMsg, count int, choose func(int)) {
 func (m *Model) chooseAccount(index int) {
 	choice := m.accounts[index]
 	m.account = &choice
-	m.permissionSets = permissionSetsFor(m.options, choice.id)
+	m.permissionSets = requestopts.PermissionSets(m.options, choice.ID)
 	m.permission = nil
 	m.durationSeconds = 0
 	m.durationInput.SetValue("")
@@ -245,13 +207,11 @@ func (m *Model) updateReason(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.notice = "Complete the earlier wizard steps first."
 			return m, nil
 		}
-		m.selection = Selection{
-			AccountID:         m.account.id,
-			AccountName:       m.account.name,
-			PermissionSetARN:  m.permission.PermissionSetARN,
-			PermissionSetName: m.permission.PermissionSetName,
-			DurationSeconds:   m.durationSeconds,
-			Reason:            reason,
+		m.selection = api.CreateRequestInput{
+			AccountID:        m.account.ID,
+			PermissionSetARN: m.permission.PermissionSetARN,
+			DurationSeconds:  m.durationSeconds,
+			Reason:           reason,
 		}
 		m.done = true
 		return m, tea.Quit
@@ -261,8 +221,7 @@ func (m *Model) updateReason(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// goBack mirrors the Slack wizard's Edit affordance: editing a step drops that
-// step and every dependent selection while preserving the typed reason.
+// goBack drops the edited step and its dependents while preserving the typed reason.
 func (m *Model) goBack() (tea.Model, tea.Cmd) {
 	m.notice = ""
 	switch m.step {
@@ -272,7 +231,7 @@ func (m *Model) goBack() (tea.Model, tea.Cmd) {
 	case 2:
 		if m.account != nil {
 			for i, choice := range m.accounts {
-				if choice.id == m.account.id {
+				if choice.ID == m.account.ID {
 					m.cursor = i
 					break
 				}
@@ -326,9 +285,9 @@ func (m *Model) View() string {
 	}
 	if m.step >= 2 && m.account != nil {
 		if m.step == 2 {
-			fmt.Fprintf(&b, "  Account: %s (%s)  [esc to edit]\n\n", m.account.name, m.account.id)
+			fmt.Fprintf(&b, "  Account: %s (%s)  [esc to edit]\n\n", m.account.Name, m.account.ID)
 		} else {
-			fmt.Fprintf(&b, "  Account: %s (%s)\n", m.account.name, m.account.id)
+			fmt.Fprintf(&b, "  Account: %s (%s)\n", m.account.Name, m.account.ID)
 		}
 	}
 	if m.step >= 3 && m.permission != nil {
@@ -354,7 +313,7 @@ func (m *Model) View() string {
 			if i == m.cursor {
 				prefix = "> "
 			}
-			fmt.Fprintf(&b, "%s%s (%s)\n", prefix, choice.name, choice.id)
+			fmt.Fprintf(&b, "%s%s (%s)\n", prefix, choice.Name, choice.ID)
 		}
 		b.WriteString("\n↑/↓ move · enter select · ctrl+c cancel\n")
 	case 2:
@@ -392,42 +351,16 @@ func displayName(name, fallback string) string {
 	return fallback
 }
 
-func uniqueAccounts(options []Option) []accountChoice {
-	seen := map[string]bool{}
-	accounts := make([]accountChoice, 0)
-	for _, option := range options {
-		if seen[option.AccountID] {
-			continue
-		}
-		seen[option.AccountID] = true
-		accounts = append(accounts, accountChoice{id: option.AccountID, name: option.AccountName})
-	}
-	return accounts
-}
-
-func permissionSetsFor(options []Option, accountID string) []Option {
-	seen := map[string]bool{}
-	result := make([]Option, 0)
-	for _, option := range options {
-		if option.AccountID != accountID || seen[option.PermissionSetARN] {
-			continue
-		}
-		seen[option.PermissionSetARN] = true
-		result = append(result, option)
-	}
-	return result
-}
-
 func (m *Model) accountIndex(id string) int {
 	for i, choice := range m.accounts {
-		if choice.id == id {
+		if choice.ID == id {
 			return i
 		}
 	}
 	return -1
 }
 
-func optionIndex(options []Option, arn string) int {
+func optionIndex(options []api.RequestOption, arn string) int {
 	for i, option := range options {
 		if option.PermissionSetARN == arn {
 			return i

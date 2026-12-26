@@ -15,6 +15,11 @@ import (
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 )
 
+var (
+	requestTestRequestedAt = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	requestTestUpdatedAt   = time.Date(2026, 12, 1, 10, 0, 1, 0, time.UTC)
+)
+
 func credentialsFor(endpoint, access, refresh string) credstore.Credentials {
 	return credstore.Credentials{
 		Endpoint:             endpoint,
@@ -36,14 +41,14 @@ func newAuthedClient(t *testing.T, endpoint string) *api.Client {
 	return client
 }
 
-func requestOptionBody() map[string]any {
-	return map[string]any{
-		"accountId":          "267047063437",
-		"accountName":        "the_wilmotts",
-		"permissionSetArn":   "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
-		"permissionSetName":  "JitGuard-Admin",
-		"maxDurationSeconds": 172800,
-		"reasonRequired":     false,
+func requestOptionFixture() api.RequestOption {
+	return api.RequestOption{
+		AccountID:          "267047063437",
+		AccountName:        "the_wilmotts",
+		PermissionSetARN:   "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
+		PermissionSetName:  "JitGuard-Admin",
+		MaxDurationSeconds: 172800,
+		ReasonRequired:     false,
 	}
 }
 
@@ -53,7 +58,9 @@ func TestRequestOptionsSendsAuthenticatedGETAndDecodesOptions(t *testing.T) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
-		writeJSON(t, w, http.StatusOK, map[string]any{"options": []any{requestOptionBody()}}, nil)
+		writeJSON(t, w, http.StatusOK, api.RequestOptionsResponse{
+			Options: []api.RequestOption{requestOptionFixture()},
+		}, nil)
 	}))
 	defer server.Close()
 
@@ -72,10 +79,9 @@ func TestRequestOptionsSendsAuthenticatedGETAndDecodesOptions(t *testing.T) {
 		t.Fatalf("options = %+v, want 1 option", options.Options)
 	}
 	got := options.Options[0]
-	if got.AccountID != "267047063437" || got.AccountName != "the_wilmotts" ||
-		got.PermissionSetARN != "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin" ||
-		got.PermissionSetName != "JitGuard-Admin" || got.MaxDurationSeconds != 172800 || got.ReasonRequired {
-		t.Fatalf("option = %+v", got)
+	want := requestOptionFixture()
+	if got != want {
+		t.Fatalf("option = %+v, want %+v", got, want)
 	}
 }
 
@@ -88,14 +94,22 @@ func TestSubmitRequestSendsRawPayloadAndIdempotencyKey(t *testing.T) {
 		gotKey = r.Header.Get("Idempotency-Key")
 		gotContentType = r.Header.Get("Content-Type")
 		gotBody, _ = io.ReadAll(r.Body)
-		writeJSON(t, w, http.StatusAccepted, map[string]any{
-			"accessRequestId": "AR#01J8ZINTERACTION00000001",
-			"state":           "accepted",
+		writeJSON(t, w, http.StatusAccepted, api.CreateRequestResponse{
+			AccessRequestID: "AR#01J8ZINTERACTION00000001",
+			State:           "accepted",
 		}, nil)
 	}))
 	defer server.Close()
 
-	payload := []byte(`{"accountId":"267047063437","permissionSetArn":"arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin","durationSeconds":7200,"reason":"incident response"}`)
+	payload, err := json.Marshal(api.CreateRequestInput{
+		AccountID:        "267047063437",
+		PermissionSetARN: "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
+		DurationSeconds:  7200,
+		Reason:           "incident response",
+	})
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
 	client := newAuthedClient(t, server.URL)
 	response, err := client.SubmitRequest(t.Context(), "idem-key-1", payload)
 	if err != nil {
@@ -113,8 +127,9 @@ func TestSubmitRequestSendsRawPayloadAndIdempotencyKey(t *testing.T) {
 	if string(gotBody) != string(payload) {
 		t.Fatalf("body = %q, want exact payload %q", gotBody, payload)
 	}
-	if response.AccessRequestID != "AR#01J8ZINTERACTION00000001" || response.State != "accepted" {
-		t.Fatalf("response = %+v", response)
+	wantResponse := api.CreateRequestResponse{AccessRequestID: "AR#01J8ZINTERACTION00000001", State: "accepted"}
+	if *response != wantResponse {
+		t.Fatalf("response = %+v, want %+v", *response, wantResponse)
 	}
 }
 
@@ -122,14 +137,14 @@ func TestSubmitRequestSurfacesProblemExtensions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":             400,
-			"title":              "Bad Request",
-			"detail":             "The requested duration exceeds the 48-hour maximum.",
-			"error":              "duration_exceeded",
-			"maxDurationSeconds": 172800,
-			"field":              "durationSeconds",
-			"requestId":          "req-1",
+		_ = json.NewEncoder(w).Encode(api.Problem{
+			Status:             400,
+			Title:              "Bad Request",
+			Detail:             "The requested duration exceeds the 48-hour maximum.",
+			Error:              api.ErrorCodeDurationExceeded,
+			MaxDurationSeconds: 172800,
+			Field:              "durationSeconds",
+			RequestID:          "req-1",
 		})
 	}))
 	defer server.Close()
@@ -140,7 +155,7 @@ func TestSubmitRequestSurfacesProblemExtensions(t *testing.T) {
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("SubmitRequest() error = %v (%T), want *api.APIError", err, err)
 	}
-	if apiErr.ErrorCode() != "duration_exceeded" {
+	if apiErr.ErrorCode() != api.ErrorCodeDurationExceeded {
 		t.Fatalf("ErrorCode() = %q, want duration_exceeded", apiErr.ErrorCode())
 	}
 	if apiErr.Problem.MaxDurationSeconds != 172800 {
@@ -159,21 +174,23 @@ func TestGetRequestEscapesAccessRequestIDAndSendsWaitSeconds(t *testing.T) {
 		gotPath = r.URL.Path
 		gotEscapedPath = r.URL.EscapedPath()
 		gotWait = r.URL.Query().Get("waitSeconds")
-		writeJSON(t, w, http.StatusOK, map[string]any{
-			"accessRequestId":   id,
-			"requesterEmail":    "cli-user@test.com",
-			"promotedEmail":     "cli-user@test.com",
-			"accountId":         "267047063437",
-			"accountName":       "the_wilmotts",
-			"permissionSetArn":  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
-			"permissionSetName": "JitGuard-Admin",
-			"requestedAt":       "2026-12-01T10:00:00.000Z",
-			"durationSeconds":   7200,
-			"reason":            "incident response",
-			"state":             "pending_approval",
-			"displayState":      "pending_approval",
-			"promotion":         nil,
-			"updatedAt":         "2026-12-01T10:00:01.000Z",
+		writeJSON(t, w, http.StatusOK, api.RequestDetail{
+			RequestSummary: api.RequestSummary{
+				AccessRequestID:   id,
+				RequesterEmail:    "cli-user@test.com",
+				PromotedEmail:     "cli-user@test.com",
+				AccountID:         "267047063437",
+				AccountName:       "the_wilmotts",
+				PermissionSetARN:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
+				PermissionSetName: "JitGuard-Admin",
+				RequestedAt:       requestTestRequestedAt,
+				DurationSeconds:   7200,
+				Reason:            "incident response",
+				State:             "pending_approval",
+				DisplayState:      api.DisplayStatePendingApproval,
+				Promotion:         nil,
+			},
+			UpdatedAt: requestTestUpdatedAt,
 		}, nil)
 	}))
 	defer server.Close()
@@ -195,7 +212,7 @@ func TestGetRequestEscapesAccessRequestIDAndSendsWaitSeconds(t *testing.T) {
 	if gotWait != "5" {
 		t.Fatalf("waitSeconds = %q, want 5", gotWait)
 	}
-	if detail.AccessRequestID != id || detail.DisplayState != "pending_approval" || detail.DurationSeconds != 7200 {
+	if detail.AccessRequestID != id || detail.DisplayState != api.DisplayStatePendingApproval || detail.DurationSeconds != 7200 {
 		t.Fatalf("detail = %+v", detail)
 	}
 	if detail.Promotion != nil {
@@ -212,19 +229,19 @@ func TestListRequestsSendsStatusAndLimitQuery(t *testing.T) {
 		gotStatus = r.URL.Query().Get("status")
 		gotLimit = r.URL.Query().Get("limit")
 		mu.Unlock()
-		writeJSON(t, w, http.StatusOK, map[string]any{
-			"items":      []any{},
-			"nextCursor": nil,
+		writeJSON(t, w, http.StatusOK, api.RequestsPage{
+			Items:      []api.RequestSummary{},
+			NextCursor: nil,
 		}, nil)
 	}))
 	defer server.Close()
 
 	client := newAuthedClient(t, server.URL)
-	page, err := client.ListRequests(t.Context(), "active", 100)
+	page, err := client.ListRequests(t.Context(), api.RequestStatusActive, 100)
 	if err != nil {
 		t.Fatalf("ListRequests() error = %v", err)
 	}
-	if gotPath != "/api/v1/cli/requests" || gotStatus != "active" || gotLimit != "100" {
+	if gotPath != "/api/v1/cli/requests" || gotStatus != api.RequestStatusActive || gotLimit != "100" {
 		t.Fatalf("request = path %q status %q limit %q", gotPath, gotStatus, gotLimit)
 	}
 	if len(page.Items) != 0 {
@@ -238,13 +255,13 @@ func TestSubmitRequestRetriesWithSamePayloadAfterRefresh(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/token":
-			writeJSON(t, w, http.StatusOK, map[string]any{
-				"accessToken":          "new-access",
-				"refreshToken":         "new-refresh",
-				"tokenType":            "Bearer",
-				"accessTokenExpiresAt": "2026-12-01T11:00:00.000Z",
-				"expiresInSeconds":     900,
-				"sessionId":            "session-1",
+			writeJSON(t, w, http.StatusOK, api.TokenResponse{
+				AccessToken:          "new-access",
+				RefreshToken:         "new-refresh",
+				TokenType:            "Bearer",
+				AccessTokenExpiresAt: time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC),
+				ExpiresInSeconds:     900,
+				SessionID:            "session-1",
 			}, nil)
 		case "/api/v1/cli/requests":
 			body, _ := io.ReadAll(r.Body)
@@ -252,9 +269,9 @@ func TestSubmitRequestRetriesWithSamePayloadAfterRefresh(t *testing.T) {
 			bodies = append(bodies, string(body))
 			mu.Unlock()
 			if r.Header.Get("Authorization") == "Bearer new-access" {
-				writeJSON(t, w, http.StatusAccepted, map[string]any{
-					"accessRequestId": "AR#01J8ZINTERACTION00000001",
-					"state":           "accepted",
+				writeJSON(t, w, http.StatusAccepted, api.CreateRequestResponse{
+					AccessRequestID: "AR#01J8ZINTERACTION00000001",
+					State:           "accepted",
 				}, nil)
 				return
 			}
@@ -274,7 +291,14 @@ func TestSubmitRequestRetriesWithSamePayloadAfterRefresh(t *testing.T) {
 	}
 	client.SetTokenSource(api.NewSessionSource(store, client))
 
-	payload := []byte(`{"accountId":"267047063437","permissionSetArn":"arn","durationSeconds":3600}`)
+	payload, err := json.Marshal(api.CreateRequestInput{
+		AccountID:        "267047063437",
+		PermissionSetARN: "arn",
+		DurationSeconds:  3600,
+	})
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
 	if _, err := client.SubmitRequest(t.Context(), "idem-refresh", payload); err != nil {
 		t.Fatalf("SubmitRequest() error = %v", err)
 	}

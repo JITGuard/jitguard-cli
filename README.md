@@ -89,11 +89,14 @@ jitguard request <account> <permission-set> <hours>   # unambiguous long form
 Submission sends one `Idempotency-Key` per logical request and reuses the same
 key and identical JSON body bytes when retrying timeouts, `503 publish_failed`,
 `409 idempotency_in_progress` (after `Retry-After`) and rate limits. Then the
-CLI briefly polls `GET /api/v1/cli/requests/{accessRequestId}`: `granted` exits
-`0`, `denied`/`rejected`/`failed`/`expired` print the outcome and exit `1`,
-and a still-pending request prints its id with guidance for `status` and
-`watch`, exiting with the pending code `3`. `--json` writes the same fields as
-one clean JSON document on stdout.
+CLI briefly observes `GET /api/v1/cli/requests/{accessRequestId}` with
+`waitSeconds=1`: `granted` exits `0`, `denied`/`rejected`/`failed`/`expired`
+print the outcome and exit `1`, and a still-pending request prints its id with
+guidance for `status` and `watch`, exiting with the pending code `3`. A request
+accepted by the server whose record is not readable yet (pre-intake `404`) or
+cannot be observed after acceptance also falls back to that pending outcome, so
+the caller always receives the id and never retries a duplicate submission.
+`--json` writes the same fields as one clean JSON document on stdout.
 
 ## Compatibility
 

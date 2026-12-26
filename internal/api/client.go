@@ -259,11 +259,6 @@ type requestOptions struct {
 	headers       map[string]string
 }
 
-func (c *Client) doWithHeaders(ctx context.Context, method, path string, payload []byte, headers map[string]string, out any, opts requestOptions) error {
-	opts.headers = headers
-	return c.doPayload(ctx, method, path, payload, out, opts)
-}
-
 func (c *Client) do(ctx context.Context, method, path string, body, out any, opts requestOptions) error {
 	var payload []byte
 	if body != nil {
@@ -365,9 +360,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-func isSessionEndingErrorCode(code string) bool {
+func isSessionEndingErrorCode(code ErrorCode) bool {
 	switch code {
-	case "invalid_grant", "invalid_request", "access_denied":
+	case ErrorCodeInvalidGrant, ErrorCodeInvalidRequest, ErrorCodeAccessDenied:
 		return true
 	default:
 		return false
@@ -414,16 +409,16 @@ func parseRetryAfter(value string) time.Duration {
 
 // Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
-	Type               string `json:"type"`
-	Title              string `json:"title"`
-	Status             int    `json:"status"`
-	Detail             string `json:"detail"`
-	Instance           string `json:"instance"`
-	RequestID          string `json:"requestId"`
-	Error              string `json:"error"`
-	Message            string `json:"message"`
-	Field              string `json:"field"`
-	MaxDurationSeconds int    `json:"maxDurationSeconds"`
+	Type               string    `json:"type"`
+	Title              string    `json:"title"`
+	Status             int       `json:"status"`
+	Detail             string    `json:"detail"`
+	Instance           string    `json:"instance"`
+	RequestID          string    `json:"requestId"`
+	Error              ErrorCode `json:"error"`
+	Message            string    `json:"message"`
+	Field              string    `json:"field"`
+	MaxDurationSeconds int       `json:"maxDurationSeconds"`
 }
 
 // APIError is a non-2xx response other than HTTP 426.
@@ -434,7 +429,7 @@ type APIError struct {
 }
 
 // ErrorCode returns the stable machine error code from the problem body.
-func (e *APIError) ErrorCode() string { return e.Problem.Error }
+func (e *APIError) ErrorCode() ErrorCode { return e.Problem.Error }
 
 // DetailText returns the most specific human explanation available.
 func (e *APIError) DetailText() string {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 	"github.com/zalando/go-keyring"
@@ -120,6 +121,7 @@ type harness struct {
 	sleeper *fakeSleeper
 	env     map[string]string
 	now     time.Time
+	keySeq  int
 }
 
 func newHarness(t *testing.T, handler http.Handler) *harness {
@@ -142,6 +144,10 @@ func newHarness(t *testing.T, handler http.Handler) *harness {
 		Store:      h.store,
 		Sleep:      h.sleeper.Sleep,
 		Now:        func() time.Time { return h.now },
+	}
+	h.deps.GenerateIdempotencyKey = func() (string, error) {
+		h.keySeq++
+		return fmt.Sprintf("cli-request-test-%d", h.keySeq), nil
 	}
 	return h
 }
@@ -166,16 +172,16 @@ func writeJSON(w http.ResponseWriter, status int, body any, headers map[string]s
 	}
 }
 
-func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+func writeProblem(w http.ResponseWriter, status int, code api.ErrorCode, detail string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"type":      "https://api.jitguard.com/problems/test",
-		"title":     http.StatusText(status),
-		"status":    status,
-		"detail":    detail,
-		"error":     code,
-		"requestId": "req-test",
+	_ = json.NewEncoder(w).Encode(api.Problem{
+		Type:      "https://api.jitguard.com/problems/test",
+		Title:     http.StatusText(status),
+		Status:    status,
+		Detail:    detail,
+		Error:     code,
+		RequestID: "req-test",
 	})
 }
 

@@ -53,21 +53,21 @@ type RequestPromotion struct {
 
 // RequestSummary is one Access request row from GET /requests.
 type RequestSummary struct {
-	AccessRequestID   string            `json:"accessRequestId"`
-	RequesterEmail    string            `json:"requesterEmail"`
-	PromotedEmail     string            `json:"promotedEmail"`
-	AccountID         string            `json:"accountId"`
-	AccountName       string            `json:"accountName"`
-	PermissionSetARN  string            `json:"permissionSetArn"`
-	PermissionSetName string            `json:"permissionSetName"`
-	RequestedAt       time.Time         `json:"requestedAt"`
-	DurationSeconds   int               `json:"durationSeconds"`
-	Reason            string            `json:"reason"`
-	State             string            `json:"state"`
-	Outcome           string            `json:"outcome,omitempty"`
-	ReasonCode        string            `json:"reasonCode,omitempty"`
-	DisplayState      string            `json:"displayState"`
-	Promotion         *RequestPromotion `json:"promotion"`
+	AccessRequestID   string              `json:"accessRequestId"`
+	RequesterEmail    string              `json:"requesterEmail"`
+	PromotedEmail     string              `json:"promotedEmail"`
+	AccountID         string              `json:"accountId"`
+	AccountName       string              `json:"accountName"`
+	PermissionSetARN  string              `json:"permissionSetArn"`
+	PermissionSetName string              `json:"permissionSetName"`
+	RequestedAt       time.Time           `json:"requestedAt"`
+	DurationSeconds   int                 `json:"durationSeconds"`
+	Reason            string              `json:"reason"`
+	State             string              `json:"state"`
+	Outcome           string              `json:"outcome,omitempty"`
+	ReasonCode        string              `json:"reasonCode,omitempty"`
+	DisplayState      RequestDisplayState `json:"displayState"`
+	Promotion         *RequestPromotion   `json:"promotion"`
 }
 
 // RequestDetail is the lifecycle detail returned by GET /requests/{accessRequestId}.
@@ -109,8 +109,10 @@ func (c *Client) SubmitRequest(ctx context.Context, key string, payload []byte) 
 		return nil, fmt.Errorf("idempotency key is %d characters; maximum is 256", len(key))
 	}
 	var response CreateRequestResponse
-	headers := map[string]string{"Idempotency-Key": key}
-	if err := c.doWithHeaders(ctx, http.MethodPost, "/requests", payload, headers, &response, requestOptions{authenticated: true}); err != nil {
+	if err := c.doPayload(ctx, http.MethodPost, "/requests", payload, &response, requestOptions{
+		authenticated: true,
+		headers:       map[string]string{"Idempotency-Key": key},
+	}); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(response.AccessRequestID) == "" {

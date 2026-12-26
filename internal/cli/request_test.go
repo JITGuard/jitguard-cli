@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,17 +16,26 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 	"github.com/JITGuard/jitguard-cli/internal/tui"
 )
 
 const (
-	requestAccountID   = "267047063437"
-	requestAccountName = "the_wilmotts"
-	requestPSARN       = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
-	requestPSName      = "JitGuard-Admin"
-	requestAccessID    = "AR#01J8ZINTERACTION00000001"
-	requestMaxDuration = 172800
+	requestAccountID      = "267047063437"
+	requestAccountName    = "the_wilmotts"
+	requestPSARN          = "arn:aws:sso:::permissionSet/ssoins-test/ps-admin"
+	requestPSName         = "JitGuard-Admin"
+	requestViewerPSARN    = "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer"
+	requestViewerPSName   = "JitGuard-Viewer"
+	requestAccessID       = "AR#01J8ZINTERACTION00000001"
+	requestMaxDuration    = 172800
+	requestListFailedCode = api.ErrorCode("list_failed")
+)
+
+var (
+	requestRequestedAt = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	requestUpdatedAt   = time.Date(2026, 12, 1, 10, 0, 5, 0, time.UTC)
 )
 
 type createCall struct {
@@ -42,8 +52,8 @@ type requestAPI struct {
 	t *testing.T
 
 	mu          sync.Mutex
-	options     []map[string]any
-	activeItems []map[string]any
+	options     []api.RequestOption
+	activeItems []api.RequestSummary
 
 	optionsHandler func(w http.ResponseWriter, r *http.Request)
 	createHandler  func(index int, w http.ResponseWriter, r *http.Request, call createCall)
@@ -60,55 +70,77 @@ type requestAPI struct {
 
 func newRequestAPI() *requestAPI {
 	return &requestAPI{
-		options: []map[string]any{
-			optionRow(requestAccountID, requestAccountName, requestPSARN, requestPSName, requestMaxDuration, false),
-		},
+		options: []api.RequestOption{defaultRequestOption()},
 	}
 }
 
-func optionRow(accountID, accountName, psARN, psName string, maxSeconds int, reasonRequired bool) map[string]any {
-	return map[string]any{
-		"accountId":          accountID,
-		"accountName":        accountName,
-		"permissionSetArn":   psARN,
-		"permissionSetName":  psName,
-		"maxDurationSeconds": maxSeconds,
-		"reasonRequired":     reasonRequired,
+func defaultRequestOption() api.RequestOption {
+	return api.RequestOption{
+		AccountID:          requestAccountID,
+		AccountName:        requestAccountName,
+		PermissionSetARN:   requestPSARN,
+		PermissionSetName:  requestPSName,
+		MaxDurationSeconds: requestMaxDuration,
 	}
 }
 
-func requestDetailBody(id, displayState string) map[string]any {
-	state := displayState
+func requestDetail(id string, displayState api.RequestDisplayState) api.RequestDetail {
+	state := string(displayState)
 	switch displayState {
-	case "granted":
+	case api.DisplayStateGranted:
 		state = "approved"
-	case "denied", "rejected", "failed", "expired":
-		state = displayState
+	case api.DisplayStateDenied, api.DisplayStateRejected, api.DisplayStateFailed, api.DisplayStateExpired:
+		state = string(displayState)
 	}
-	var promotion any
-	if displayState == "granted" {
-		promotion = map[string]any{
-			"promotionId": "promo-1",
-			"status":      "active",
-			"startedAt":   "2026-12-01T10:00:05.000Z",
-			"expiresAt":   "2026-12-01T12:00:05.000Z",
+	var promotion *api.RequestPromotion
+	if displayState == api.DisplayStateGranted {
+		expires := requestUpdatedAt.Add(2 * time.Hour)
+		promotion = &api.RequestPromotion{
+			PromotionID: "promo-1",
+			Status:      api.RequestStatusActive,
+			StartedAt:   requestUpdatedAt,
+			ExpiresAt:   &expires,
 		}
 	}
-	return map[string]any{
-		"accessRequestId":   id,
-		"requesterEmail":    "cli-user@test.com",
-		"promotedEmail":     "cli-user@test.com",
-		"accountId":         requestAccountID,
-		"accountName":       requestAccountName,
-		"permissionSetArn":  requestPSARN,
-		"permissionSetName": requestPSName,
-		"requestedAt":       "2026-12-01T10:00:00.000Z",
-		"durationSeconds":   7200,
-		"reason":            "incident response",
-		"state":             state,
-		"displayState":      displayState,
-		"promotion":         promotion,
-		"updatedAt":         "2026-12-01T10:00:05.000Z",
+	return api.RequestDetail{
+		RequestSummary: api.RequestSummary{
+			AccessRequestID:   id,
+			RequesterEmail:    "cli-user@test.com",
+			PromotedEmail:     "cli-user@test.com",
+			AccountID:         requestAccountID,
+			AccountName:       requestAccountName,
+			PermissionSetARN:  requestPSARN,
+			PermissionSetName: requestPSName,
+			RequestedAt:       requestRequestedAt,
+			DurationSeconds:   7200,
+			Reason:            "incident response",
+			State:             state,
+			DisplayState:      displayState,
+			Promotion:         promotion,
+		},
+		UpdatedAt: requestUpdatedAt,
+	}
+}
+
+func activeSummary(id string) api.RequestSummary {
+	return api.RequestSummary{
+		AccessRequestID:   id,
+		RequesterEmail:    "cli-user@test.com",
+		PromotedEmail:     "cli-user@test.com",
+		AccountID:         requestAccountID,
+		AccountName:       requestAccountName,
+		PermissionSetARN:  requestPSARN,
+		PermissionSetName: requestPSName,
+		RequestedAt:       requestRequestedAt,
+		DurationSeconds:   7200,
+		Reason:            "incident response",
+		State:             "approved",
+		DisplayState:      api.DisplayStateGranted,
+		Promotion: &api.RequestPromotion{
+			PromotionID: "promo-active",
+			Status:      api.RequestStatusActive,
+			StartedAt:   requestRequestedAt,
+		},
 	}
 }
 
@@ -125,14 +157,14 @@ func (a *requestAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && path == "/api/v1/cli/request-options":
 		a.mu.Lock()
 		a.optionCalls++
-		options := append([]map[string]any(nil), a.options...)
+		options := append([]api.RequestOption{}, a.options...)
 		handler := a.optionsHandler
 		a.mu.Unlock()
 		if handler != nil {
 			handler(w, r)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"options": options}, apiHeaders())
+		writeJSON(w, http.StatusOK, api.RequestOptionsResponse{Options: options}, apiHeaders())
 	case r.Method == http.MethodPost && path == "/api/v1/cli/requests":
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -148,17 +180,17 @@ func (a *requestAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			handler(index, w, r, call)
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{
-			"accessRequestId": requestAccessID,
-			"state":           "accepted",
+		writeJSON(w, http.StatusAccepted, api.CreateRequestResponse{
+			AccessRequestID: requestAccessID,
+			State:           "accepted",
 		}, apiHeaders())
 	case r.Method == http.MethodGet && path == "/api/v1/cli/requests":
 		a.mu.Lock()
 		a.activeCalls++
-		items := append([]map[string]any(nil), a.activeItems...)
+		items := append([]api.RequestSummary{}, a.activeItems...)
 		status := a.activeStatus
 		a.mu.Unlock()
-		if r.URL.Query().Get("status") != "active" {
+		if r.URL.Query().Get("status") != api.RequestStatusActive {
 			a.recordUnexpected(r)
 			http.NotFound(w, r)
 			return
@@ -167,10 +199,10 @@ func (a *requestAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if status == http.StatusTooManyRequests {
 				w.Header().Set("Retry-After", "1")
 			}
-			writeProblem(w, status, "list_failed", "active promotions unavailable")
+			writeProblem(w, status, requestListFailedCode, "active promotions unavailable")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nil}, apiHeaders())
+		writeJSON(w, http.StatusOK, api.RequestsPage{Items: items, NextCursor: nil}, apiHeaders())
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/cli/requests/"):
 		call := detailCall{ID: strings.TrimPrefix(path, "/api/v1/cli/requests/"), Wait: r.URL.Query().Get("waitSeconds")}
 		a.mu.Lock()
@@ -182,7 +214,7 @@ func (a *requestAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			handler(index, w, r, call)
 			return
 		}
-		writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "granted"), apiHeaders())
+		writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
 	default:
 		a.recordUnexpected(r)
 		http.NotFound(w, r)
@@ -218,9 +250,9 @@ func newRequestHarness(t *testing.T, fixture *requestAPI) *harness {
 	return h
 }
 
-func decodeCreateBody(t *testing.T, call createCall) map[string]any {
+func decodeCreateBody(t *testing.T, call createCall) api.CreateRequestInput {
 	t.Helper()
-	var body map[string]any
+	var body api.CreateRequestInput
 	if err := json.Unmarshal(call.Body, &body); err != nil {
 		t.Fatalf("create body is not JSON: %q: %v", call.Body, err)
 	}
@@ -237,7 +269,7 @@ func (a *requestAPI) snapshot() (creates []createCall, details []detailCall, opt
 
 func grantAllDetails(a *requestAPI) {
 	a.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-		writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "granted"), apiHeaders())
+		writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
 	}
 }
 
@@ -261,17 +293,17 @@ func TestRequestShorthandSubmitsAndReportsGranted(t *testing.T) {
 		t.Fatalf("Idempotency-Key = %q, want 1-256 characters", creates[0].Key)
 	}
 	body := decodeCreateBody(t, creates[0])
-	if body["accountId"] != requestAccountID || body["permissionSetArn"] != requestPSARN {
-		t.Fatalf("create body = %v", body)
+	if body.AccountID != requestAccountID || body.PermissionSetARN != requestPSARN {
+		t.Fatalf("create body = %+v", body)
 	}
-	if body["durationSeconds"] != float64(7200) {
-		t.Fatalf("durationSeconds = %v, want 7200", body["durationSeconds"])
+	if body.DurationSeconds != 7200 {
+		t.Fatalf("durationSeconds = %d, want 7200", body.DurationSeconds)
 	}
-	if _, present := body["reason"]; present {
-		t.Fatalf("body included absent reason: %v", body)
+	if bytes.Contains(creates[0].Body, []byte(`"reason"`)) {
+		t.Fatalf("body included absent reason: %s", creates[0].Body)
 	}
-	if details[0].ID != requestAccessID || details[0].Wait != "" {
-		t.Fatalf("detail call = %+v, want immediate GET without waitSeconds", details[0])
+	if details[0].ID != requestAccessID || details[0].Wait != "1" {
+		t.Fatalf("detail call = %+v, want bounded GET with waitSeconds=1", details[0])
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{requestAccessID, "granted", requestAccountName, requestPSName} {
@@ -298,31 +330,31 @@ func TestRequestLongFormWithReasonAndJSON(t *testing.T) {
 		t.Fatalf("create calls = %d, want 1", len(creates))
 	}
 	body := decodeCreateBody(t, creates[0])
-	if body["durationSeconds"] != float64(5400) {
-		t.Fatalf("durationSeconds = %v, want 5400", body["durationSeconds"])
+	if body.DurationSeconds != 5400 {
+		t.Fatalf("durationSeconds = %d, want 5400", body.DurationSeconds)
 	}
-	if body["reason"] != "incident response" {
-		t.Fatalf("reason = %v, want incident response", body["reason"])
+	if body.Reason != "incident response" {
+		t.Fatalf("reason = %q, want incident response", body.Reason)
 	}
 	lines := nonEmptyLines(h.stdout.String())
 	if len(lines) != 1 {
 		t.Fatalf("stdout lines = %v, want one JSON document", lines)
 	}
-	var out map[string]any
+	var out cli.RequestOutcome
 	if err := json.Unmarshal([]byte(lines[0]), &out); err != nil {
 		t.Fatalf("stdout is not JSON: %q: %v", lines[0], err)
 	}
-	if out["accessRequestId"] != requestAccessID {
-		t.Fatalf("JSON accessRequestId = %v", out["accessRequestId"])
+	if out.AccessRequestID != requestAccessID {
+		t.Fatalf("JSON accessRequestId = %q", out.AccessRequestID)
 	}
-	if out["displayState"] != "granted" || out["state"] != "approved" {
-		t.Fatalf("JSON state fields = %v", out)
+	if out.DisplayState != api.DisplayStateGranted || out.State != "approved" {
+		t.Fatalf("JSON state fields = %+v", out)
 	}
-	if out["accountId"] != requestAccountID || out["permissionSetName"] != requestPSName || out["durationSeconds"] != float64(7200) {
-		t.Fatalf("JSON request fields = %v", out)
+	if out.AccountID != requestAccountID || out.PermissionSetName != requestPSName || out.DurationSeconds != 7200 {
+		t.Fatalf("JSON request fields = %+v", out)
 	}
-	if out["pending"] != false {
-		t.Fatalf("JSON pending = %v, want false", out["pending"])
+	if out.Pending {
+		t.Fatalf("JSON pending = %v, want false", out.Pending)
 	}
 	if h.stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", h.stderr.String())
@@ -347,9 +379,6 @@ func TestRequestResolvesAccountAndPermissionSetForms(t *testing.T) {
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			fixture := newRequestAPI()
-			fixture.options = []map[string]any{
-				optionRow(requestAccountID, requestAccountName, requestPSARN, requestPSName, requestMaxDuration, false),
-			}
 			grantAllDetails(fixture)
 			h := newRequestHarness(t, fixture)
 			code := h.run(tt.account, tt.ps, "2", "--endpoint", h.server.URL)
@@ -361,8 +390,8 @@ func TestRequestResolvesAccountAndPermissionSetForms(t *testing.T) {
 				t.Fatalf("create calls = %d, want 1", len(creates))
 			}
 			body := decodeCreateBody(t, creates[0])
-			if body["accountId"] != tt.wantAcct || body["permissionSetArn"] != tt.wantPS {
-				t.Fatalf("body = %v, want account %s ps %s", body, tt.wantAcct, tt.wantPS)
+			if body.AccountID != tt.wantAcct || body.PermissionSetARN != tt.wantPS {
+				t.Fatalf("body = %+v, want account %s ps %s", body, tt.wantAcct, tt.wantPS)
 			}
 		})
 	}
@@ -370,10 +399,13 @@ func TestRequestResolvesAccountAndPermissionSetForms(t *testing.T) {
 
 func TestRequestAccountAmbiguityListsCandidateIDs(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.options = []map[string]any{
-		optionRow("111111111111", "Production", requestPSARN, requestPSName, requestMaxDuration, false),
-		optionRow("222222222222", "Preprod", requestPSARN, requestPSName, requestMaxDuration, false),
-	}
+	production := defaultRequestOption()
+	production.AccountID = "111111111111"
+	production.AccountName = "Production"
+	preprod := defaultRequestOption()
+	preprod.AccountID = "222222222222"
+	preprod.AccountName = "Preprod"
+	fixture.options = []api.RequestOption{production, preprod}
 	h := newRequestHarness(t, fixture)
 	code := h.run("Pr", requestPSName, "2h", "--endpoint", h.server.URL)
 	if code == 0 {
@@ -394,10 +426,10 @@ func TestRequestAccountAmbiguityListsCandidateIDs(t *testing.T) {
 func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 	t.Run("ambiguous permission set lists candidates", func(t *testing.T) {
 		fixture := newRequestAPI()
-		fixture.options = []map[string]any{
-			optionRow(requestAccountID, requestAccountName, requestPSARN, "JitGuard-Admin", requestMaxDuration, false),
-			optionRow(requestAccountID, requestAccountName, "arn:aws:sso:::permissionSet/ssoins-test/ps-audit", "JitGuard-Audit", requestMaxDuration, false),
-		}
+		audit := defaultRequestOption()
+		audit.PermissionSetARN = "arn:aws:sso:::permissionSet/ssoins-test/ps-audit"
+		audit.PermissionSetName = "JitGuard-Audit"
+		fixture.options = []api.RequestOption{defaultRequestOption(), audit}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, "JitGuard-A", "2h", "--endpoint", h.server.URL)
 		if code == 0 {
@@ -417,9 +449,6 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 
 	t.Run("not eligible", func(t *testing.T) {
 		fixture := newRequestAPI()
-		fixture.options = []map[string]any{
-			optionRow(requestAccountID, requestAccountName, requestPSARN, "JitGuard-Admin", requestMaxDuration, false),
-		}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, "Billing", "2h", "--endpoint", h.server.URL)
 		if code == 0 {
@@ -440,19 +469,11 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 
 	t.Run("already active via active list fallback", func(t *testing.T) {
 		fixture := newRequestAPI()
-		fixture.options = []map[string]any{
-			optionRow(requestAccountID, requestAccountName, "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer", "JitGuard-Viewer", requestMaxDuration, false),
-		}
-		fixture.activeItems = []map[string]any{{
-			"accessRequestId":   "AR#active1",
-			"accountId":         requestAccountID,
-			"accountName":       requestAccountName,
-			"permissionSetArn":  requestPSARN,
-			"permissionSetName": requestPSName,
-			"displayState":      "granted",
-			"state":             "approved",
-			"promotion":         map[string]any{"promotionId": "promo-active", "status": "active", "startedAt": "2026-12-01T10:00:00.000Z"},
-		}}
+		viewer := defaultRequestOption()
+		viewer.PermissionSetARN = requestViewerPSARN
+		viewer.PermissionSetName = requestViewerPSName
+		fixture.options = []api.RequestOption{viewer}
+		fixture.activeItems = []api.RequestSummary{activeSummary("AR#active1")}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
 		if code == 0 {
@@ -474,7 +495,7 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 	t.Run("already active returned by submission", func(t *testing.T) {
 		fixture := newRequestAPI()
 		fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-			writeProblem(w, http.StatusConflict, "pair_already_active", "An active promotion already exists for this account and permission set.")
+			writeProblem(w, http.StatusConflict, api.ErrorCodePairAlreadyActive, "An active promotion already exists for this account and permission set.")
 		}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -489,7 +510,7 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 	t.Run("not eligible returned by submission", func(t *testing.T) {
 		fixture := newRequestAPI()
 		fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-			writeProblem(w, http.StatusUnprocessableEntity, "pair_not_eligible", "The account and permission set are not eligible for you to request.")
+			writeProblem(w, http.StatusUnprocessableEntity, api.ErrorCodePairNotEligible, "The account and permission set are not eligible for you to request.")
 		}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -506,7 +527,7 @@ func TestRequestPermissionSetAmbiguityAndEligibilityErrors(t *testing.T) {
 func TestRequestDurationParsing(t *testing.T) {
 	valid := []struct {
 		input string
-		want  float64
+		want  int
 	}{
 		{input: "2", want: 7200},
 		{input: "2h", want: 7200},
@@ -531,8 +552,8 @@ func TestRequestDurationParsing(t *testing.T) {
 			if len(creates) != 1 {
 				t.Fatalf("create calls = %d, want 1", len(creates))
 			}
-			if got := decodeCreateBody(t, creates[0])["durationSeconds"]; got != tt.want {
-				t.Fatalf("durationSeconds = %v, want %v", got, tt.want)
+			if got := decodeCreateBody(t, creates[0]).DurationSeconds; got != tt.want {
+				t.Fatalf("durationSeconds = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -556,9 +577,9 @@ func TestRequestDurationParsing(t *testing.T) {
 	}
 	t.Run("above pair maximum", func(t *testing.T) {
 		fixture := newRequestAPI()
-		fixture.options = []map[string]any{
-			optionRow(requestAccountID, requestAccountName, requestPSARN, requestPSName, 3600, false),
-		}
+		option := defaultRequestOption()
+		option.MaxDurationSeconds = 3600
+		fixture.options = []api.RequestOption{option}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
 		if code != 2 {
@@ -627,9 +648,10 @@ func TestRequestReservedSubcommandsTakePrecedenceOverShorthand(t *testing.T) {
 
 	t.Run("account named like a subcommand is reachable via request long form", func(t *testing.T) {
 		fixture := newRequestAPI()
-		fixture.options = []map[string]any{
-			optionRow("999999999999", "status", requestPSARN, requestPSName, requestMaxDuration, false),
-		}
+		option := defaultRequestOption()
+		option.AccountID = "999999999999"
+		option.AccountName = "status"
+		fixture.options = []api.RequestOption{option}
 		grantAllDetails(fixture)
 		h := newRequestHarness(t, fixture)
 		code := h.run("request", "status", requestPSName, "2h", "--endpoint", h.server.URL)
@@ -637,13 +659,13 @@ func TestRequestReservedSubcommandsTakePrecedenceOverShorthand(t *testing.T) {
 			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 		}
 		creates, _, _, _, _ := fixture.snapshot()
-		if len(creates) != 1 || decodeCreateBody(t, creates[0])["accountId"] != "999999999999" {
-			t.Fatalf("create calls/body = %+v", creates)
+		if len(creates) != 1 || decodeCreateBody(t, creates[0]).AccountID != "999999999999" {
+			t.Fatalf("create calls = %+v", creates)
 		}
 	})
 }
 
-func writeProblemWithHeaders(w http.ResponseWriter, status int, code, detail string, headers map[string]string) {
+func writeProblemWithHeaders(w http.ResponseWriter, status int, code api.ErrorCode, detail string, headers map[string]string) {
 	for key, value := range headers {
 		w.Header().Set(key, value)
 	}
@@ -654,10 +676,10 @@ func TestRequestIdempotencyReusesKeyAndBodyOn503(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(index int, w http.ResponseWriter, _ *http.Request, _ createCall) {
 		if index == 0 {
-			writeProblemWithHeaders(w, http.StatusServiceUnavailable, "publish_failed", "The access request could not be submitted. Retry the request.", map[string]string{"Retry-After": "2"})
+			writeProblemWithHeaders(w, http.StatusServiceUnavailable, api.ErrorCodePublishFailed, "The access request could not be submitted. Retry the request.", map[string]string{"Retry-After": "2"})
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"accessRequestId": requestAccessID, "state": "accepted"}, apiHeaders())
+		writeJSON(w, http.StatusAccepted, api.CreateRequestResponse{AccessRequestID: requestAccessID, State: "accepted"}, apiHeaders())
 	}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
@@ -670,8 +692,8 @@ func TestRequestIdempotencyReusesKeyAndBodyOn503(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key == "" || creates[0].Key != creates[1].Key {
-		t.Fatalf("Idempotency-Keys = %q and %q, want same non-empty key", creates[0].Key, creates[1].Key)
+	if creates[0].Key != "cli-request-test-1" || creates[0].Key != creates[1].Key {
+		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic cli-request-test-1 reused", creates[0].Key, creates[1].Key)
 	}
 	if !bytes.Equal(creates[0].Body, creates[1].Body) {
 		t.Fatalf("body bytes changed on retry: %q vs %q", creates[0].Body, creates[1].Body)
@@ -699,7 +721,7 @@ func TestRequestIdempotencyReusesKeyAndBodyOnTimeout(t *testing.T) {
 			_ = conn.Close()
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"accessRequestId": requestAccessID, "state": "accepted"}, apiHeaders())
+		writeJSON(w, http.StatusAccepted, api.CreateRequestResponse{AccessRequestID: requestAccessID, State: "accepted"}, apiHeaders())
 	}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
@@ -712,8 +734,8 @@ func TestRequestIdempotencyReusesKeyAndBodyOnTimeout(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key == "" || creates[0].Key != creates[1].Key {
-		t.Fatalf("Idempotency-Keys = %q and %q, want same key", creates[0].Key, creates[1].Key)
+	if creates[0].Key != "cli-request-test-1" || creates[0].Key != creates[1].Key {
+		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic key reused", creates[0].Key, creates[1].Key)
 	}
 	if !bytes.Equal(creates[0].Body, creates[1].Body) {
 		t.Fatalf("body bytes changed on retry: %q vs %q", creates[0].Body, creates[1].Body)
@@ -724,10 +746,10 @@ func TestRequestIdempotencyInProgressRetriesAfterRetryAfter(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(index int, w http.ResponseWriter, _ *http.Request, _ createCall) {
 		if index == 0 {
-			writeProblemWithHeaders(w, http.StatusConflict, "idempotency_in_progress", "A request with this Idempotency-Key is still in progress. Retry shortly.", map[string]string{"Retry-After": "1"})
+			writeProblemWithHeaders(w, http.StatusConflict, api.ErrorCodeIdempotencyInProgress, "A request with this Idempotency-Key is still in progress. Retry shortly.", map[string]string{"Retry-After": "1"})
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"accessRequestId": requestAccessID, "state": "accepted"}, apiHeaders())
+		writeJSON(w, http.StatusAccepted, api.CreateRequestResponse{AccessRequestID: requestAccessID, State: "accepted"}, apiHeaders())
 	}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
@@ -749,7 +771,7 @@ func TestRequestIdempotencyInProgressRetriesAfterRetryAfter(t *testing.T) {
 func TestRequestIdempotencyConflictIsClientBugWithoutRetry(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-		writeProblem(w, http.StatusConflict, "idempotency_conflict", "This Idempotency-Key was already used with a different request body.")
+		writeProblem(w, http.StatusConflict, api.ErrorCodeIdempotencyConflict, "This Idempotency-Key was already used with a different request body.")
 	}
 	h := newRequestHarness(t, fixture)
 
@@ -784,55 +806,91 @@ func TestRequestFreshIdempotencyKeyForNewRequest(t *testing.T) {
 	if len(creates) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(creates))
 	}
-	if creates[0].Key == "" || creates[1].Key == "" || creates[0].Key == creates[1].Key {
-		t.Fatalf("Idempotency-Keys = %q and %q, want distinct non-empty keys", creates[0].Key, creates[1].Key)
+	if creates[0].Key != "cli-request-test-1" || creates[1].Key != "cli-request-test-2" {
+		t.Fatalf("Idempotency-Keys = %q and %q, want deterministic fresh keys", creates[0].Key, creates[1].Key)
 	}
 }
 
-func TestRequestRateLimitingRetriesThenSucceedsOrFailsClearly(t *testing.T) {
-	t.Run("retries after Retry-After", func(t *testing.T) {
-		fixture := newRequestAPI()
-		fixture.createHandler = func(index int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-			if index == 0 {
-				writeProblemWithHeaders(w, http.StatusTooManyRequests, "rate_limited", "Too many requests.", map[string]string{"Retry-After": "3"})
-				return
-			}
-			writeJSON(w, http.StatusAccepted, map[string]any{"accessRequestId": requestAccessID, "state": "accepted"}, apiHeaders())
-		}
-		grantAllDetails(fixture)
-		h := newRequestHarness(t, fixture)
-		code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		if len(creates) != 2 || creates[0].Key != creates[1].Key || !bytes.Equal(creates[0].Body, creates[1].Body) {
-			t.Fatalf("rate-limit retry did not reuse key/body: %+v", creates)
-		}
-		if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 3*time.Second {
-			t.Fatalf("sleeps = %v, want [3s]", sleeps)
-		}
-	})
+func TestRequestIdempotencyKeyGeneratorFailureStopsBeforeSubmit(t *testing.T) {
+	fixture := newRequestAPI()
+	h := newRequestHarness(t, fixture)
+	h.deps.GenerateIdempotencyKey = func() (string, error) {
+		return "", errors.New("entropy unavailable")
+	}
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("POST called despite key generation failure: %d calls", len(creates))
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "generate idempotency key") || !strings.Contains(stderr, "entropy unavailable") {
+		t.Fatalf("stderr = %q, want key generation failure", stderr)
+	}
+}
 
-	t.Run("exhausted retries fails clearly", func(t *testing.T) {
-		fixture := newRequestAPI()
-		fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-			writeProblemWithHeaders(w, http.StatusTooManyRequests, "rate_limited", "Too many requests.", map[string]string{"Retry-After": "3"})
+func TestRequestDefaultIdempotencyKeyFormat(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.GenerateIdempotencyKey = nil
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if len(creates) != 1 {
+		t.Fatalf("create calls = %d, want 1", len(creates))
+	}
+	if !strings.HasPrefix(creates[0].Key, "cli-request-") || len(creates[0].Key) != len("cli-request-")+32 {
+		t.Fatalf("Idempotency-Key = %q, want cli-request- prefix plus 32 hex characters", creates[0].Key)
+	}
+}
+
+func TestRequestRateLimitRetriesThenSucceeds(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.createHandler = func(index int, w http.ResponseWriter, _ *http.Request, _ createCall) {
+		if index == 0 {
+			writeProblemWithHeaders(w, http.StatusTooManyRequests, api.ErrorCodeRateLimited, "Too many requests.", map[string]string{"Retry-After": "3"})
+			return
 		}
-		h := newRequestHarness(t, fixture)
-		code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		if len(creates) != 4 {
-			t.Fatalf("create calls = %d, want 4 bounded attempts", len(creates))
-		}
-		stderr := h.stderr.String()
-		if !strings.Contains(strings.ToLower(stderr), "rate limiting") {
-			t.Fatalf("stderr = %q, want rate limiting message", stderr)
-		}
-	})
+		writeJSON(w, http.StatusAccepted, api.CreateRequestResponse{AccessRequestID: requestAccessID, State: "accepted"}, apiHeaders())
+	}
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if len(creates) != 2 || creates[0].Key != creates[1].Key || !bytes.Equal(creates[0].Body, creates[1].Body) {
+		t.Fatalf("rate-limit retry did not reuse key/body: %+v", creates)
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 3*time.Second {
+		t.Fatalf("sleeps = %v, want [3s]", sleeps)
+	}
+}
+
+func TestRequestRateLimitExhaustionFailsClearly(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
+		writeProblemWithHeaders(w, http.StatusTooManyRequests, api.ErrorCodeRateLimited, "Too many requests.", map[string]string{"Retry-After": "3"})
+	}
+	h := newRequestHarness(t, fixture)
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if len(creates) != 4 {
+		t.Fatalf("create calls = %d, want 4 bounded attempts", len(creates))
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(strings.ToLower(stderr), "rate limiting") {
+		t.Fatalf("stderr = %q, want rate limiting message", stderr)
+	}
 }
 
 func TestRequestUpgradeRequiredExits4(t *testing.T) {
@@ -843,7 +901,7 @@ func TestRequestUpgradeRequiredExits4(t *testing.T) {
 			w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
 			w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
 			w.WriteHeader(http.StatusUpgradeRequired)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "cli_version_unsupported", "detail": "below minimum"})
+			_ = json.NewEncoder(w).Encode(api.Problem{Error: api.ErrorCodeCLIVersionUnsupported, Detail: "below minimum"})
 		}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -865,7 +923,7 @@ func TestRequestUpgradeRequiredExits4(t *testing.T) {
 			w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
 			w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
 			w.WriteHeader(http.StatusUpgradeRequired)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "cli_version_unsupported", "detail": "below minimum"})
+			_ = json.NewEncoder(w).Encode(api.Problem{Error: api.ErrorCodeCLIVersionUnsupported, Detail: "below minimum"})
 		}
 		h := newRequestHarness(t, fixture)
 		code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -900,24 +958,24 @@ func TestRequestNotLoggedInFailsClearlyWithoutNetworkCall(t *testing.T) {
 
 func TestRequestOutcomeExitCodesAndMessages(t *testing.T) {
 	cases := []struct {
-		displayState string
+		displayState api.RequestDisplayState
 		wantCode     int
 		wantText     string
 	}{
-		{displayState: "granted", wantCode: 0, wantText: "granted"},
-		{displayState: "denied", wantCode: 1, wantText: "denied"},
-		{displayState: "rejected", wantCode: 1, wantText: "rejected"},
-		{displayState: "failed", wantCode: 1, wantText: "failed"},
-		{displayState: "expired", wantCode: 1, wantText: "expired"},
+		{displayState: api.DisplayStateGranted, wantCode: 0, wantText: "granted"},
+		{displayState: api.DisplayStateDenied, wantCode: 1, wantText: "denied"},
+		{displayState: api.DisplayStateRejected, wantCode: 1, wantText: "rejected"},
+		{displayState: api.DisplayStateFailed, wantCode: 1, wantText: "failed"},
+		{displayState: api.DisplayStateExpired, wantCode: 1, wantText: "expired"},
 	}
 	for _, tt := range cases {
-		t.Run(tt.displayState, func(t *testing.T) {
+		t.Run(string(tt.displayState), func(t *testing.T) {
 			fixture := newRequestAPI()
 			fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-				body := requestDetailBody(call.ID, tt.displayState)
-				if tt.displayState == "denied" || tt.displayState == "rejected" {
-					body["outcome"] = tt.displayState
-					body["reasonCode"] = "policy_denied"
+				body := requestDetail(call.ID, tt.displayState)
+				if tt.displayState == api.DisplayStateDenied || tt.displayState == api.DisplayStateRejected {
+					body.Outcome = string(tt.displayState)
+					body.ReasonCode = "policy_denied"
 				}
 				writeJSON(w, http.StatusOK, body, apiHeaders())
 			}
@@ -930,7 +988,7 @@ func TestRequestOutcomeExitCodesAndMessages(t *testing.T) {
 			if !strings.Contains(stdout, requestAccessID) || !strings.Contains(stdout, tt.wantText) {
 				t.Fatalf("stdout = %q, want id and %q", stdout, tt.wantText)
 			}
-			if tt.displayState == "denied" && !strings.Contains(stdout, "policy_denied") {
+			if tt.displayState == api.DisplayStateDenied && !strings.Contains(stdout, "policy_denied") {
 				t.Fatalf("stdout = %q, want reason code", stdout)
 			}
 			if h.stderr.Len() != 0 {
@@ -941,11 +999,15 @@ func TestRequestOutcomeExitCodesAndMessages(t *testing.T) {
 }
 
 func TestRequestPendingExitsWithPendingCodeAndGuidance(t *testing.T) {
-	for _, state := range []string{"checking", "pending_approval", "approved"} {
-		t.Run(state, func(t *testing.T) {
+	for _, state := range []api.RequestDisplayState{
+		api.DisplayStateChecking,
+		api.DisplayStatePendingApproval,
+		api.DisplayStateApproved,
+	} {
+		t.Run(string(state), func(t *testing.T) {
 			fixture := newRequestAPI()
 			fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-				writeJSON(w, http.StatusOK, requestDetailBody(call.ID, state), apiHeaders())
+				writeJSON(w, http.StatusOK, requestDetail(call.ID, state), apiHeaders())
 			}
 			h := newRequestHarness(t, fixture)
 			code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -965,8 +1027,13 @@ func TestRequestPendingExitsWithPendingCodeAndGuidance(t *testing.T) {
 			if len(detailCalls) != 4 {
 				t.Fatalf("detail calls = %d, want 4 bounded observations", len(detailCalls))
 			}
-			if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
-				t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+			for _, call := range detailCalls {
+				if call.Wait != "1" {
+					t.Fatalf("detail call waitSeconds = %q, want 1", call.Wait)
+				}
+			}
+			if sleeps := h.sleeper.durations(); len(sleeps) != 0 {
+				t.Fatalf("sleeps = %v, want no local sleep between bounded waits", sleeps)
 			}
 		})
 	}
@@ -976,10 +1043,55 @@ func TestRequestObservationCatchesImmediateDecision(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
 		if index == 0 {
-			writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "pending_approval"), apiHeaders())
+			writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStatePendingApproval), apiHeaders())
 			return
 		}
-		writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "granted"), apiHeaders())
+		writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
+	}
+	h := newRequestHarness(t, fixture)
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	_, details, _, _, _ := fixture.snapshot()
+	if len(details) != 2 {
+		t.Fatalf("detail calls = %d, want 2", len(details))
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 0 {
+		t.Fatalf("sleeps = %v, want none between bounded waits", sleeps)
+	}
+	if !strings.Contains(h.stdout.String(), "granted") {
+		t.Fatalf("stdout = %q, want granted", h.stdout.String())
+	}
+}
+
+func TestRequestObservationRespectsRateLimitRetryAfter(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
+		if index == 0 {
+			writeProblemWithHeaders(w, http.StatusTooManyRequests, api.ErrorCodeRateLimited, "slow down", map[string]string{"Retry-After": "2"})
+			return
+		}
+		writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
+	}
+	h := newRequestHarness(t, fixture)
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 2*time.Second {
+		t.Fatalf("sleeps = %v, want [2s]", sleeps)
+	}
+}
+
+func TestRequestObservationRetriesNotFoundUntilCreated(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
+		if index == 0 {
+			writeProblem(w, http.StatusNotFound, api.ErrorCodeNotFound, "Access request not found.")
+			return
+		}
+		writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
 	}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -998,42 +1110,138 @@ func TestRequestObservationCatchesImmediateDecision(t *testing.T) {
 	}
 }
 
-func TestRequestObservationRespectsRateLimitRetryAfter(t *testing.T) {
+func TestRequestObservationNotFoundAfterAcceptedFallsBackToPending(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-		if index == 0 {
-			writeProblemWithHeaders(w, http.StatusTooManyRequests, "rate_limited", "slow down", map[string]string{"Retry-After": "2"})
-			return
-		}
-		writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "granted"), apiHeaders())
+	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ detailCall) {
+		writeProblem(w, http.StatusNotFound, api.ErrorCodeNotFound, "Access request not found.")
 	}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 2*time.Second {
-		t.Fatalf("sleeps = %v, want [2s]", sleeps)
+	creates, details, _, _, _ := fixture.snapshot()
+	if len(creates) != 1 {
+		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
+	}
+	if len(details) != 4 {
+		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{requestAccessID, "pending", "jitguard status", "jitguard watch " + requestAccessID} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want %q", stdout, want)
+		}
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty pending output", h.stderr.String())
 	}
 }
 
-func TestRequestObservationFailureIsClearAndIncludesID(t *testing.T) {
+func TestRequestObservationNotFoundAfterAcceptedFallsBackToPendingJSON(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ detailCall) {
-		writeProblem(w, http.StatusInternalServerError, "internal_error", "state store unavailable")
+		writeProblem(w, http.StatusNotFound, api.ErrorCodeNotFound, "Access request not found.")
+	}
+	h := newRequestHarness(t, fixture)
+	code := h.run("request", requestAccountID, requestPSName, "2h", "--reason", "deploy", "--json", "--endpoint", h.server.URL)
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	lines := nonEmptyLines(h.stdout.String())
+	if len(lines) != 1 {
+		t.Fatalf("stdout lines = %v, want one JSON document", lines)
+	}
+	var out cli.RequestOutcome
+	if err := json.Unmarshal([]byte(lines[0]), &out); err != nil {
+		t.Fatalf("stdout is not JSON: %q: %v", lines[0], err)
+	}
+	if out.AccessRequestID != requestAccessID || out.DisplayState != api.DisplayStateChecking || out.State != "accepted" || !out.Pending {
+		t.Fatalf("JSON pending fallback = %+v", out)
+	}
+	if out.StatusCommand != "jitguard status" || out.WatchCommand != "jitguard watch "+requestAccessID || out.Guidance == "" {
+		t.Fatalf("JSON guidance fields = %+v", out)
+	}
+	if out.AccountID != requestAccountID || out.AccountName != requestAccountName ||
+		out.PermissionSetARN != requestPSARN || out.PermissionSetName != requestPSName ||
+		out.DurationSeconds != 7200 || out.Reason != "deploy" || out.Promotion != nil {
+		t.Fatalf("JSON request fields = %+v", out)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want clean JSON stderr", h.stderr.String())
+	}
+}
+
+func TestRequestObservationServerErrorsAfterAcceptedFallBackToPending(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ detailCall) {
+		writeProblem(w, http.StatusInternalServerError, api.ErrorCode("internal_error"), "state store unavailable")
 	}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
-	if code != 1 {
-		t.Fatalf("exit code = %d, want 1; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	stderr := h.stderr.String()
-	if !strings.Contains(stderr, requestAccessID) || !strings.Contains(stderr, "could not be read") {
-		t.Fatalf("stderr = %q, want submitted id and read failure", stderr)
-	}
-	creates, _, _, _, _ := fixture.snapshot()
+	creates, details, _, _, _ := fixture.snapshot()
 	if len(creates) != 1 {
 		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
+	}
+	if len(details) != 4 {
+		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{requestAccessID, "pending", "jitguard status", "jitguard watch " + requestAccessID} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want %q", stdout, want)
+		}
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty pending output", h.stderr.String())
+	}
+}
+
+func TestRequestObservationNetworkErrorsAfterAcceptedFallBackToPending(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ detailCall) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Errorf("response writer cannot hijack")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("Hijack() error = %v", err)
+			return
+		}
+		_ = conn.Close()
+	}
+	h := newRequestHarness(t, fixture)
+	h.deps.HTTPClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	creates, details, _, _, _ := fixture.snapshot()
+	if len(creates) != 1 {
+		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
+	}
+	if len(details) != 4 {
+		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	}
+	if !strings.Contains(h.stdout.String(), requestAccessID) || !strings.Contains(h.stdout.String(), "pending") {
+		t.Fatalf("stdout = %q, want pending outcome with id", h.stdout.String())
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty pending output", h.stderr.String())
 	}
 }
 
@@ -1041,7 +1249,7 @@ func TestRequestJSONPendingAndDeniedOutputsAreClean(t *testing.T) {
 	t.Run("pending", func(t *testing.T) {
 		fixture := newRequestAPI()
 		fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-			writeJSON(w, http.StatusOK, requestDetailBody(call.ID, "pending_approval"), apiHeaders())
+			writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStatePendingApproval), apiHeaders())
 		}
 		h := newRequestHarness(t, fixture)
 		code := h.run("request", requestAccountID, requestPSName, "2h", "--json", "--endpoint", h.server.URL)
@@ -1052,15 +1260,15 @@ func TestRequestJSONPendingAndDeniedOutputsAreClean(t *testing.T) {
 		if len(lines) != 1 {
 			t.Fatalf("stdout lines = %v, want one JSON document", lines)
 		}
-		var out map[string]any
+		var out cli.RequestOutcome
 		if err := json.Unmarshal([]byte(lines[0]), &out); err != nil {
 			t.Fatalf("stdout is not JSON: %q: %v", lines[0], err)
 		}
-		if out["accessRequestId"] != requestAccessID || out["displayState"] != "pending_approval" || out["pending"] != true {
-			t.Fatalf("JSON = %v", out)
+		if out.AccessRequestID != requestAccessID || out.DisplayState != api.DisplayStatePendingApproval || !out.Pending {
+			t.Fatalf("JSON = %+v", out)
 		}
-		if out["statusCommand"] != "jitguard status" || out["watchCommand"] != "jitguard watch "+requestAccessID {
-			t.Fatalf("JSON guidance = %v", out)
+		if out.StatusCommand != "jitguard status" || out.WatchCommand != "jitguard watch "+requestAccessID {
+			t.Fatalf("JSON guidance = %+v", out)
 		}
 		if h.stderr.Len() != 0 {
 			t.Fatalf("stderr = %q, want clean JSON stderr", h.stderr.String())
@@ -1070,9 +1278,9 @@ func TestRequestJSONPendingAndDeniedOutputsAreClean(t *testing.T) {
 	t.Run("denied", func(t *testing.T) {
 		fixture := newRequestAPI()
 		fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
-			body := requestDetailBody(call.ID, "denied")
-			body["outcome"] = "denied"
-			body["reasonCode"] = "policy_denied"
+			body := requestDetail(call.ID, api.DisplayStateDenied)
+			body.Outcome = "denied"
+			body.ReasonCode = "policy_denied"
 			writeJSON(w, http.StatusOK, body, apiHeaders())
 		}
 		h := newRequestHarness(t, fixture)
@@ -1080,12 +1288,12 @@ func TestRequestJSONPendingAndDeniedOutputsAreClean(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 		}
-		var out map[string]any
+		var out cli.RequestOutcome
 		if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &out); err != nil {
 			t.Fatalf("stdout is not JSON: %q: %v", h.stdout.String(), err)
 		}
-		if out["displayState"] != "denied" || out["outcome"] != "denied" || out["reasonCode"] != "policy_denied" || out["pending"] != false {
-			t.Fatalf("JSON = %v", out)
+		if out.DisplayState != api.DisplayStateDenied || out.Outcome != "denied" || out.ReasonCode != "policy_denied" || out.Pending {
+			t.Fatalf("JSON = %+v", out)
 		}
 		if h.stderr.Len() != 0 {
 			t.Fatalf("stderr = %q, want empty (outcome reported via JSON/exit code)", h.stderr.String())
@@ -1098,12 +1306,12 @@ func TestRequestServerDurationExceededIsClear(t *testing.T) {
 	fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
 		w.Header().Set("Content-Type", "application/problem+json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":             400,
-			"title":              "Bad Request",
-			"detail":             "The requested duration exceeds the 48-hour maximum.",
-			"error":              "duration_exceeded",
-			"maxDurationSeconds": 172800,
+		_ = json.NewEncoder(w).Encode(api.Problem{
+			Status:             400,
+			Title:              "Bad Request",
+			Detail:             "The requested duration exceeds the 48-hour maximum.",
+			Error:              api.ErrorCodeDurationExceeded,
+			MaxDurationSeconds: 172800,
 		})
 	}
 	h := newRequestHarness(t, fixture)
@@ -1121,29 +1329,18 @@ type scriptedWizard struct {
 	keys      []tea.Msg
 	called    bool
 	options   []api.RequestOption
-	prefill   tui.Prefill
+	prefill   api.CreateRequestInput
 	startStep int
 	startView string
-	selection tui.Selection
+	selection api.CreateRequestInput
 	err       error
 }
 
-func (s *scriptedWizard) run(_ context.Context, options []api.RequestOption, prefill tui.Prefill) (tui.Selection, error) {
+func (s *scriptedWizard) run(_ context.Context, options []api.RequestOption, prefill api.CreateRequestInput) (api.CreateRequestInput, error) {
 	s.called = true
 	s.options = options
 	s.prefill = prefill
-	tuiOptions := make([]tui.Option, 0, len(options))
-	for _, option := range options {
-		tuiOptions = append(tuiOptions, tui.Option{
-			AccountID:          option.AccountID,
-			AccountName:        option.AccountName,
-			PermissionSetARN:   option.PermissionSetARN,
-			PermissionSetName:  option.PermissionSetName,
-			MaxDurationSeconds: option.MaxDurationSeconds,
-			ReasonRequired:     option.ReasonRequired,
-		})
-	}
-	model := tui.New(tuiOptions, prefill)
+	model := tui.New(options, prefill)
 	s.startStep = model.Step()
 	s.startView = model.View()
 	for _, msg := range s.keys {
@@ -1151,13 +1348,13 @@ func (s *scriptedWizard) run(_ context.Context, options []api.RequestOption, pre
 		model = updated.(*tui.Model)
 		if model.Cancelled() {
 			s.err = context.Canceled
-			return tui.Selection{}, s.err
+			return api.CreateRequestInput{}, s.err
 		}
 	}
 	selection, ok := model.Done()
 	if !ok {
 		s.err = fmt.Errorf("wizard did not complete at step %d: %s", model.Step(), model.View())
-		return tui.Selection{}, s.err
+		return api.CreateRequestInput{}, s.err
 	}
 	s.selection = selection
 	return selection, nil
@@ -1222,168 +1419,208 @@ func TestRequestBareInTTYOpensWizardAndSubmits(t *testing.T) {
 		t.Fatalf("create calls = %d, want 1", len(creates))
 	}
 	body := decodeCreateBody(t, creates[0])
-	if body["accountId"] != requestAccountID || body["permissionSetArn"] != requestPSARN || body["durationSeconds"] != float64(7200) || body["reason"] != "incident response" {
-		t.Fatalf("create body = %v", body)
+	if body.AccountID != requestAccountID || body.PermissionSetARN != requestPSARN || body.DurationSeconds != 7200 || body.Reason != "incident response" {
+		t.Fatalf("create body = %+v", body)
 	}
 }
 
-func TestRequestPartialPositionalsOpenPrefilledWizard(t *testing.T) {
-	t.Run("account only starts at permission set", func(t *testing.T) {
-		fixture := newRequestAPI()
-		grantAllDetails(fixture)
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(
-			enterKey,
-			textKeys("2h"), enterKey,
-			enterKey,
-		)}
-		h.deps.RunWizard = wizard.run
-		code := h.run("request", requestAccountName, "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
-		}
-		if wizard.startStep != 2 || wizard.prefill.AccountID != requestAccountID || wizard.prefill.PermissionSetARN != "" {
-			t.Fatalf("start step=%d prefill=%+v", wizard.startStep, wizard.prefill)
-		}
-		if !strings.Contains(wizard.startView, "Production") && !strings.Contains(wizard.startView, requestAccountName) {
-			t.Fatalf("prefilled view = %q, want locked account", wizard.startView)
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		body := decodeCreateBody(t, creates[0])
-		if body["permissionSetArn"] != requestPSARN || body["durationSeconds"] != float64(7200) {
-			t.Fatalf("create body = %v", body)
-		}
-	})
+func TestRequestBareInvocationAcceptsReasonAndEndpointFlags(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(
+		enterKey, enterKey,
+		textKeys("2h"), enterKey,
+		enterKey,
+	)}
+	h.deps.RunWizard = wizard.run
 
-	t.Run("account and permission set start at duration", func(t *testing.T) {
-		fixture := newRequestAPI()
-		grantAllDetails(fixture)
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(
-			textKeys("90m"), enterKey,
-			textKeys("maintenance"), enterKey,
-		)}
-		h.deps.RunWizard = wizard.run
-		code := h.run(requestAccountName, requestPSName, "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
-		}
-		if wizard.startStep != 3 || wizard.prefill.AccountID != requestAccountID || wizard.prefill.PermissionSetARN != requestPSARN {
-			t.Fatalf("start step=%d prefill=%+v", wizard.startStep, wizard.prefill)
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		body := decodeCreateBody(t, creates[0])
-		if body["durationSeconds"] != float64(5400) || body["reason"] != "maintenance" {
-			t.Fatalf("create body = %v", body)
-		}
-	})
+	code := h.run("--reason", "deploy", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if !wizard.called || wizard.startStep != 1 {
+		t.Fatalf("wizard called=%v startStep=%d", wizard.called, wizard.startStep)
+	}
+	if wizard.prefill.Reason != "deploy" {
+		t.Fatalf("prefill = %+v, want reason deploy", wizard.prefill)
+	}
+	creates, _, optionCalls, _, _ := fixture.snapshot()
+	if optionCalls != 1 || len(creates) != 1 {
+		t.Fatalf("option calls=%d create calls=%d, want 1 and 1", optionCalls, len(creates))
+	}
+	if body := decodeCreateBody(t, creates[0]); body.Reason != "deploy" || body.DurationSeconds != 7200 {
+		t.Fatalf("create body = %+v, want prefilled reason deploy", body)
+	}
+}
 
-	t.Run("reason flag prefills TUI reason", func(t *testing.T) {
-		fixture := newRequestAPI()
-		grantAllDetails(fixture)
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(
-			enterKey,
-			textKeys("2h"), enterKey,
-			enterKey,
-		)}
-		h.deps.RunWizard = wizard.run
-		code := h.run("request", requestAccountName, "--reason", "planned maintenance", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
-		}
-		if wizard.prefill.Reason != "planned maintenance" {
-			t.Fatalf("prefill = %+v, want reason", wizard.prefill)
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		if body := decodeCreateBody(t, creates[0]); body["reason"] != "planned maintenance" {
-			t.Fatalf("create body = %v, want prefilled reason", body)
-		}
-	})
+func TestRequestBareJSONFlagRefusesInteractiveWizard(t *testing.T) {
+	fixture := newRequestAPI()
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(enterKey)}
+	h.deps.RunWizard = wizard.run
 
-	t.Run("complete positionals in TTY skip TUI", func(t *testing.T) {
-		fixture := newRequestAPI()
-		grantAllDetails(fixture)
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(enterKey)}
-		h.deps.RunWizard = wizard.run
-		code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		if wizard.called {
-			t.Fatalf("TUI opened for complete positionals")
-		}
-	})
+	code := h.run("--json", "--endpoint", h.server.URL)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if wizard.called {
+		t.Fatalf("wizard opened in JSON mode")
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "Usage:") || strings.Contains(stderr, "flag provided but not defined") {
+		t.Fatalf("stderr = %q, want usage without flag error", stderr)
+	}
+}
 
-	t.Run("cancelled wizard exits 130 without submit", func(t *testing.T) {
-		fixture := newRequestAPI()
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: []tea.Msg{tea.KeyMsg{Type: tea.KeyCtrlC}}}
-		h.deps.RunWizard = wizard.run
-		code := h.run("request", requestAccountName, "--endpoint", h.server.URL)
-		if code != 130 {
-			t.Fatalf("exit code = %d, want 130; stderr=%q", code, h.stderr.String())
-		}
-		creates, _, _, _, _ := fixture.snapshot()
-		if len(creates) != 0 {
-			t.Fatalf("POST called after cancelled wizard")
-		}
-	})
+func TestRequestPartialAccountStartsWizardAtPermissionSet(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(
+		enterKey,
+		textKeys("2h"), enterKey,
+		enterKey,
+	)}
+	h.deps.RunWizard = wizard.run
+	code := h.run("request", requestAccountName, "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if wizard.startStep != 2 || wizard.prefill.AccountID != requestAccountID || wizard.prefill.PermissionSetARN != "" {
+		t.Fatalf("start step=%d prefill=%+v", wizard.startStep, wizard.prefill)
+	}
+	if !strings.Contains(wizard.startView, requestAccountName) {
+		t.Fatalf("prefilled view = %q, want locked account", wizard.startView)
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	body := decodeCreateBody(t, creates[0])
+	if body.PermissionSetARN != requestPSARN || body.DurationSeconds != 7200 {
+		t.Fatalf("create body = %+v", body)
+	}
+}
 
-	t.Run("empty options fails without wizard", func(t *testing.T) {
-		fixture := newRequestAPI()
-		fixture.options = []map[string]any{}
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(enterKey)}
-		h.deps.RunWizard = wizard.run
-		code := h.run("--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if wizard.called {
-			t.Fatalf("wizard opened with no eligible options")
-		}
-		if !strings.Contains(h.stderr.String(), "no eligible") {
-			t.Fatalf("stderr = %q, want no eligible error", h.stderr.String())
-		}
-	})
+func TestRequestPartialAccountAndPermissionSetStartWizardAtDuration(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(
+		textKeys("90m"), enterKey,
+		textKeys("maintenance"), enterKey,
+	)}
+	h.deps.RunWizard = wizard.run
+	code := h.run(requestAccountName, requestPSName, "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if wizard.startStep != 3 || wizard.prefill.AccountID != requestAccountID || wizard.prefill.PermissionSetARN != requestPSARN {
+		t.Fatalf("start step=%d prefill=%+v", wizard.startStep, wizard.prefill)
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	body := decodeCreateBody(t, creates[0])
+	if body.DurationSeconds != 5400 || body.Reason != "maintenance" {
+		t.Fatalf("create body = %+v", body)
+	}
+}
 
-	t.Run("json refuses interactive wizard", func(t *testing.T) {
-		fixture := newRequestAPI()
-		h := newRequestHarness(t, fixture)
-		h.deps.IsTTY = true
-		wizard := &scriptedWizard{keys: keySequence(enterKey)}
-		h.deps.RunWizard = wizard.run
-		code := h.run("request", requestAccountName, "--json", "--endpoint", h.server.URL)
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if wizard.called {
-			t.Fatalf("wizard opened in JSON mode")
-		}
-	})
+func TestRequestReasonFlagPrefillsWizard(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(
+		enterKey,
+		textKeys("2h"), enterKey,
+		enterKey,
+	)}
+	h.deps.RunWizard = wizard.run
+	code := h.run("request", requestAccountName, "--reason", "planned maintenance", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if wizard.prefill.Reason != "planned maintenance" {
+		t.Fatalf("prefill = %+v, want reason", wizard.prefill)
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if body := decodeCreateBody(t, creates[0]); body.Reason != "planned maintenance" {
+		t.Fatalf("create body = %+v, want prefilled reason", body)
+	}
+}
+
+func TestRequestCompletePositionalsSkipWizardInTTY(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(enterKey)}
+	h.deps.RunWizard = wizard.run
+	code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if wizard.called {
+		t.Fatalf("TUI opened for complete positionals")
+	}
+}
+
+func TestRequestCancelledWizardExitsWithInterruptedCode(t *testing.T) {
+	fixture := newRequestAPI()
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: []tea.Msg{tea.KeyMsg{Type: tea.KeyCtrlC}}}
+	h.deps.RunWizard = wizard.run
+	code := h.run("request", requestAccountName, "--endpoint", h.server.URL)
+	if code != 130 {
+		t.Fatalf("exit code = %d, want 130; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, _, _ := fixture.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("POST called after cancelled wizard")
+	}
+}
+
+func TestRequestEmptyOptionsFailsWithoutWizard(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.options = []api.RequestOption{}
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(enterKey)}
+	h.deps.RunWizard = wizard.run
+	code := h.run("--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if wizard.called {
+		t.Fatalf("wizard opened with no eligible options")
+	}
+	if !strings.Contains(h.stderr.String(), "no eligible") {
+		t.Fatalf("stderr = %q, want no eligible error", h.stderr.String())
+	}
+}
+
+func TestRequestJSONModeRefusesWizard(t *testing.T) {
+	fixture := newRequestAPI()
+	h := newRequestHarness(t, fixture)
+	h.deps.IsTTY = true
+	wizard := &scriptedWizard{keys: keySequence(enterKey)}
+	h.deps.RunWizard = wizard.run
+	code := h.run("request", requestAccountName, "--json", "--endpoint", h.server.URL)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if wizard.called {
+		t.Fatalf("wizard opened in JSON mode")
+	}
 }
 
 func TestRequestAlreadyActiveAccountWithNoEligibleOptions(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.options = []map[string]any{}
-	fixture.activeItems = []map[string]any{{
-		"accessRequestId":   "AR#active-only",
-		"accountId":         requestAccountID,
-		"accountName":       requestAccountName,
-		"permissionSetArn":  requestPSARN,
-		"permissionSetName": requestPSName,
-		"displayState":      "granted",
-		"state":             "approved",
-		"promotion":         map[string]any{"promotionId": "promo-active", "status": "active", "startedAt": "2026-12-01T10:00:00.000Z"},
-	}}
+	fixture.options = []api.RequestOption{}
+	fixture.activeItems = []api.RequestSummary{activeSummary("AR#active-only")}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountName, requestPSName, "2h", "--endpoint", h.server.URL)
 	if code != 1 {
@@ -1400,10 +1637,13 @@ func TestRequestAlreadyActiveAccountWithNoEligibleOptions(t *testing.T) {
 
 func TestRequestExactNameBeatsUniquePrefix(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.options = []map[string]any{
-		optionRow("111111111111", "Prod", requestPSARN, requestPSName, requestMaxDuration, false),
-		optionRow("222222222222", "Production", requestPSARN, requestPSName, requestMaxDuration, false),
-	}
+	prod := defaultRequestOption()
+	prod.AccountID = "111111111111"
+	prod.AccountName = "Prod"
+	production := defaultRequestOption()
+	production.AccountID = "222222222222"
+	production.AccountName = "Production"
+	fixture.options = []api.RequestOption{prod, production}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
 	code := h.run("PROD", requestPSName, "2h", "--endpoint", h.server.URL)
@@ -1411,8 +1651,8 @@ func TestRequestExactNameBeatsUniquePrefix(t *testing.T) {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
 	creates, _, _, _, _ := fixture.snapshot()
-	if body := decodeCreateBody(t, creates[0]); body["accountId"] != "111111111111" {
-		t.Fatalf("body = %v, want exact-name account 111111111111", body)
+	if body := decodeCreateBody(t, creates[0]); body.AccountID != "111111111111" {
+		t.Fatalf("body = %+v, want exact-name account 111111111111", body)
 	}
 }
 
@@ -1427,11 +1667,25 @@ func TestRequestFlagPlacementAndFlagErrors(t *testing.T) {
 		}
 		creates, _, _, _, _ := fixture.snapshot()
 		body := decodeCreateBody(t, creates[0])
-		if body["durationSeconds"] != float64(7200) || body["reason"] != "interspersed" {
-			t.Fatalf("body = %v", body)
+		if body.DurationSeconds != 7200 || body.Reason != "interspersed" {
+			t.Fatalf("body = %+v", body)
 		}
 		if lines := nonEmptyLines(h.stdout.String()); len(lines) != 1 {
 			t.Fatalf("stdout = %q, want JSON output", h.stdout.String())
+		}
+	})
+
+	t.Run("json flag boolean form", func(t *testing.T) {
+		fixture := newRequestAPI()
+		grantAllDetails(fixture)
+		h := newRequestHarness(t, fixture)
+		code := h.run(requestAccountName, requestPSName, "2h", "--json=false", "--endpoint", h.server.URL)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+		}
+		stdout := h.stdout.String()
+		if strings.HasPrefix(strings.TrimSpace(stdout), "{") || !strings.Contains(stdout, "granted") {
+			t.Fatalf("stdout = %q, want human output with --json=false", stdout)
 		}
 	})
 
@@ -1500,7 +1754,7 @@ func TestRequestFlagPlacementAndFlagErrors(t *testing.T) {
 func TestRequestSubmitRetriesBoundedOn503ThenFailsClearly(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-		writeProblemWithHeaders(w, http.StatusServiceUnavailable, "publish_failed", "The access request could not be submitted. Retry the request.", map[string]string{"Retry-After": "1"})
+		writeProblemWithHeaders(w, http.StatusServiceUnavailable, api.ErrorCodePublishFailed, "The access request could not be submitted. Retry the request.", map[string]string{"Retry-After": "1"})
 	}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -1528,7 +1782,7 @@ func TestRequestSubmitRetriesBoundedOn503ThenFailsClearly(t *testing.T) {
 func TestRequestNonRetryableServerErrorIsClear(t *testing.T) {
 	fixture := newRequestAPI()
 	fixture.createHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ createCall) {
-		writeProblem(w, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
+		writeProblem(w, http.StatusInternalServerError, api.ErrorCode("internal_error"), "The request could not be completed.")
 	}
 	h := newRequestHarness(t, fixture)
 	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
@@ -1544,22 +1798,45 @@ func TestRequestNonRetryableServerErrorIsClear(t *testing.T) {
 	}
 }
 
-func TestRequestObservationNotFoundFailsWithoutRetrying(t *testing.T) {
+func TestRequestActiveListFailureDuringPermissionSetResolutionIsDistinctError(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, _ detailCall) {
-		writeProblem(w, http.StatusNotFound, "not_found", "Access request not found.")
-	}
+	fixture.activeStatus = http.StatusInternalServerError
 	h := newRequestHarness(t, fixture)
-	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	code := h.run(requestAccountName, "Billing", "2h", "--endpoint", h.server.URL)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
 	}
-	_, details, _, _, _ := fixture.snapshot()
-	if len(details) != 1 {
-		t.Fatalf("detail calls = %d, want 1 (404 is not retried)", len(details))
+	creates, _, _, activeCalls, _ := fixture.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("POST called despite active-promotions failure")
 	}
-	if !strings.Contains(h.stderr.String(), requestAccessID) {
-		t.Fatalf("stderr = %q, want submitted id", h.stderr.String())
+	if activeCalls != 1 {
+		t.Fatalf("active calls = %d, want 1", activeCalls)
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "could not check active promotions") || strings.Contains(stderr, "not eligible") {
+		t.Fatalf("stderr = %q, want infrastructure error distinct from not eligible", stderr)
+	}
+}
+
+func TestRequestActiveListFailureDuringAccountResolutionIsDistinctError(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.activeStatus = http.StatusInternalServerError
+	h := newRequestHarness(t, fixture)
+	code := h.run("missing", requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	creates, _, _, activeCalls, _ := fixture.snapshot()
+	if len(creates) != 0 {
+		t.Fatalf("POST called despite active-promotions failure")
+	}
+	if activeCalls != 1 {
+		t.Fatalf("active calls = %d, want 1", activeCalls)
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "could not check active promotions") || strings.Contains(stderr, "no eligible account") {
+		t.Fatalf("stderr = %q, want infrastructure error distinct from missing account", stderr)
 	}
 }
 
@@ -1583,19 +1860,19 @@ func TestRequestPrefilledUnknownAccountFailsBeforeWizard(t *testing.T) {
 
 func TestRequestWizardRespectsEligibilityFilteringAndEdits(t *testing.T) {
 	fixture := newRequestAPI()
-	fixture.options = []map[string]any{
-		optionRow(requestAccountID, requestAccountName, requestPSARN, requestPSName, requestMaxDuration, false),
-		optionRow(requestAccountID, requestAccountName, "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer", "JitGuard-Viewer", 7200, false),
-	}
+	viewer := defaultRequestOption()
+	viewer.PermissionSetARN = requestViewerPSARN
+	viewer.PermissionSetName = requestViewerPSName
+	viewer.MaxDurationSeconds = 7200
+	fixture.options = []api.RequestOption{defaultRequestOption(), viewer}
 	grantAllDetails(fixture)
 	h := newRequestHarness(t, fixture)
 	h.deps.IsTTY = true
-	// Both positionals are supplied, so the wizard starts at duration; edit
-	// back to account, choose the other permission set, then finish.
+	// Both positionals are supplied, so the wizard starts at duration and edits back.
 	keys := keySequence(
-		escKey, escKey, // duration -> permission set -> account
-		enterKey,                                // choose account
-		tea.KeyMsg{Type: tea.KeyDown}, enterKey, // choose Viewer
+		escKey, escKey,
+		enterKey,
+		tea.KeyMsg{Type: tea.KeyDown}, enterKey,
 		textKeys("90m"), enterKey,
 		textKeys("viewer access"), enterKey,
 	)
@@ -1607,10 +1884,10 @@ func TestRequestWizardRespectsEligibilityFilteringAndEdits(t *testing.T) {
 	}
 	creates, _, _, _, _ := fixture.snapshot()
 	body := decodeCreateBody(t, creates[0])
-	if body["permissionSetArn"] != "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer" || body["durationSeconds"] != float64(5400) {
-		t.Fatalf("create body = %v, want edited Viewer pair with 90m", body)
+	if body.PermissionSetARN != requestViewerPSARN || body.DurationSeconds != 5400 {
+		t.Fatalf("create body = %+v, want edited Viewer pair with 90m", body)
 	}
-	if body["reason"] != "viewer access" {
-		t.Fatalf("reason = %v", body["reason"])
+	if body.Reason != "viewer access" {
+		t.Fatalf("reason = %q", body.Reason)
 	}
 }

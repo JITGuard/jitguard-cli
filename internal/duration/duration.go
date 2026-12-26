@@ -7,9 +7,7 @@ import (
 	"strings"
 )
 
-// Parse normalises a human duration into whole seconds. A bare number is hours;
-// suffixes s, m and h (or sec/second/seconds, min/minute/minutes, hr/hour/hours)
-// are accepted, case-insensitively, including compound forms such as 1h30m.
+// Parse normalises a human duration into whole seconds, accepting bare hours, s/m/h suffixes and compounds.
 func Parse(input string) (int, error) {
 	raw := strings.TrimSpace(input)
 	if raw == "" {
@@ -121,8 +119,7 @@ func unitSeconds(unit string) (int64, bool) {
 	}
 }
 
-// Format renders whole seconds as a compact human label such as "2 hours" or
-// "1 hour 30 minutes".
+// Format renders whole seconds as a compact human label such as "2 hours" or "1 hour 30 minutes".
 func Format(seconds int) string {
 	if seconds <= 0 {
 		return "0 seconds"

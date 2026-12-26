@@ -7,6 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/mattn/go-isatty"
+
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 )
 
@@ -27,9 +29,9 @@ func main() {
 }
 
 func isTerminal(file *os.File) bool {
-	info, err := file.Stat()
-	if err != nil {
+	if file == nil {
 		return false
 	}
-	return info.Mode()&os.ModeCharDevice != 0
+	fd := file.Fd()
+	return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd)
 }

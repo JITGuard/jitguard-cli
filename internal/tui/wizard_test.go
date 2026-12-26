@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/tui"
 )
 
@@ -15,15 +16,13 @@ const (
 	stagingViewer = "arn:aws:sso:::permissionSet/ssoins-test/ps-staging-viewer"
 )
 
-func testOptions() []tui.Option {
-	return []tui.Option{
-		{AccountID: "111111111111", AccountName: "Production", PermissionSetARN: prodAdminARN, PermissionSetName: "Admin", MaxDurationSeconds: 172800, ReasonRequired: false},
-		{AccountID: "111111111111", AccountName: "Production", PermissionSetARN: prodViewerARN, PermissionSetName: "Viewer", MaxDurationSeconds: 7200, ReasonRequired: false},
-		{AccountID: "222222222222", AccountName: "Staging", PermissionSetARN: stagingViewer, PermissionSetName: "Viewer", MaxDurationSeconds: 28800, ReasonRequired: false},
+func testOptions() []api.RequestOption {
+	return []api.RequestOption{
+		{AccountID: "111111111111", AccountName: "Production", PermissionSetARN: prodAdminARN, PermissionSetName: "Admin", MaxDurationSeconds: 172800},
+		{AccountID: "111111111111", AccountName: "Production", PermissionSetARN: prodViewerARN, PermissionSetName: "Viewer", MaxDurationSeconds: 7200},
+		{AccountID: "222222222222", AccountName: "Staging", PermissionSetARN: stagingViewer, PermissionSetName: "Viewer", MaxDurationSeconds: 28800},
 	}
 }
-
-func keyMsg(k tea.KeyMsg) tea.Msg { return k }
 
 func press(m *tui.Model, msg tea.Msg) *tui.Model {
 	updated, _ := m.Update(msg)
@@ -38,7 +37,7 @@ func typeText(m *tui.Model, text string) *tui.Model {
 }
 
 func TestWizardHappyPathFiltersAccountsAndLocksCompletedSteps(t *testing.T) {
-	m := tui.New(testOptions(), tui.Prefill{})
+	m := tui.New(testOptions(), api.CreateRequestInput{})
 
 	step1 := m.View()
 	for _, want := range []string{"Step 1 of 4", "Account", "Production", "Staging"} {
@@ -90,13 +89,11 @@ func TestWizardHappyPathFiltersAccountsAndLocksCompletedSteps(t *testing.T) {
 	if !ok {
 		t.Fatalf("wizard not done; view = %q", m.View())
 	}
-	want := tui.Selection{
-		AccountID:         "111111111111",
-		AccountName:       "Production",
-		PermissionSetARN:  prodAdminARN,
-		PermissionSetName: "Admin",
-		DurationSeconds:   5400,
-		Reason:            "incident response",
+	want := api.CreateRequestInput{
+		AccountID:        "111111111111",
+		PermissionSetARN: prodAdminARN,
+		DurationSeconds:  5400,
+		Reason:           "incident response",
 	}
 	if selection != want {
 		t.Fatalf("selection = %+v, want %+v", selection, want)
@@ -104,7 +101,7 @@ func TestWizardHappyPathFiltersAccountsAndLocksCompletedSteps(t *testing.T) {
 }
 
 func TestWizardPermissionSetListFollowsSelectedAccount(t *testing.T) {
-	m := tui.New(testOptions(), tui.Prefill{})
+	m := tui.New(testOptions(), api.CreateRequestInput{})
 	m = press(m, tea.KeyMsg{Type: tea.KeyDown})
 	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
 	view := m.View()
@@ -120,7 +117,7 @@ func TestWizardPermissionSetListFollowsSelectedAccount(t *testing.T) {
 
 func TestWizardPrefilledValuesStartAtRemainingStep(t *testing.T) {
 	t.Run("account prefilled starts at permission set", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{AccountID: "111111111111"})
+		m := tui.New(testOptions(), api.CreateRequestInput{AccountID: "111111111111"})
 		if m.Step() != 2 {
 			t.Fatalf("step = %d, want 2", m.Step())
 		}
@@ -131,7 +128,10 @@ func TestWizardPrefilledValuesStartAtRemainingStep(t *testing.T) {
 	})
 
 	t.Run("account and permission set prefilled starts at duration", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{AccountID: "111111111111", PermissionSetARN: prodAdminARN})
+		m := tui.New(testOptions(), api.CreateRequestInput{
+			AccountID:        "111111111111",
+			PermissionSetARN: prodAdminARN,
+		})
 		if m.Step() != 3 {
 			t.Fatalf("step = %d, want 3", m.Step())
 		}
@@ -146,13 +146,17 @@ func TestWizardPrefilledValuesStartAtRemainingStep(t *testing.T) {
 		}
 	})
 
-	t.Run("all values prefilled starts at reason and submits as-is", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{
+	t.Run("reason prefill appears at reason step and submits", func(t *testing.T) {
+		m := tui.New(testOptions(), api.CreateRequestInput{
 			AccountID:        "111111111111",
 			PermissionSetARN: prodAdminARN,
-			DurationSeconds:  7200,
 			Reason:           "planned maintenance",
 		})
+		if m.Step() != 3 {
+			t.Fatalf("step = %d, want 3", m.Step())
+		}
+		m = typeText(m, "2h")
+		m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
 		if m.Step() != 4 {
 			t.Fatalf("step = %d, want 4", m.Step())
 		}
@@ -174,12 +178,19 @@ func TestWizardPrefilledValuesStartAtRemainingStep(t *testing.T) {
 }
 
 func TestWizardEditClearsDependentSelectionsAndPreservesReason(t *testing.T) {
-	m := tui.New(testOptions(), tui.Prefill{
+	m := tui.New(testOptions(), api.CreateRequestInput{
 		AccountID:        "111111111111",
 		PermissionSetARN: prodAdminARN,
-		DurationSeconds:  7200,
 		Reason:           "saved reason",
 	})
+	if m.Step() != 3 {
+		t.Fatalf("step = %d, want 3", m.Step())
+	}
+	m = typeText(m, "2h")
+	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != 4 || !strings.Contains(m.View(), "saved reason") {
+		t.Fatalf("step=%d view = %q, want reason step with saved reason", m.Step(), m.View())
+	}
 	m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
 	if m.Step() != 3 {
 		t.Fatalf("step after esc from reason = %d, want 3", m.Step())
@@ -220,7 +231,10 @@ func TestWizardEditClearsDependentSelectionsAndPreservesReason(t *testing.T) {
 
 func TestWizardValidatesDurationAndRequiredReason(t *testing.T) {
 	t.Run("duration above pair maximum", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{AccountID: "111111111111", PermissionSetARN: prodViewerARN})
+		m := tui.New(testOptions(), api.CreateRequestInput{
+			AccountID:        "111111111111",
+			PermissionSetARN: prodViewerARN,
+		})
 		if m.Step() != 3 {
 			t.Fatalf("step = %d, want 3", m.Step())
 		}
@@ -245,7 +259,10 @@ func TestWizardValidatesDurationAndRequiredReason(t *testing.T) {
 	})
 
 	t.Run("invalid duration syntax", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{AccountID: "111111111111", PermissionSetARN: prodAdminARN})
+		m := tui.New(testOptions(), api.CreateRequestInput{
+			AccountID:        "111111111111",
+			PermissionSetARN: prodAdminARN,
+		})
 		m = typeText(m, "soon")
 		m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
 		if m.Step() != 3 || !strings.Contains(m.View(), "invalid duration") {
@@ -254,7 +271,7 @@ func TestWizardValidatesDurationAndRequiredReason(t *testing.T) {
 	})
 
 	t.Run("required reason cannot be empty", func(t *testing.T) {
-		options := []tui.Option{{
+		options := []api.RequestOption{{
 			AccountID:          "111111111111",
 			AccountName:        "Production",
 			PermissionSetARN:   prodAdminARN,
@@ -262,7 +279,15 @@ func TestWizardValidatesDurationAndRequiredReason(t *testing.T) {
 			MaxDurationSeconds: 7200,
 			ReasonRequired:     true,
 		}}
-		m := tui.New(options, tui.Prefill{AccountID: "111111111111", PermissionSetARN: prodAdminARN, DurationSeconds: 3600})
+		m := tui.New(options, api.CreateRequestInput{
+			AccountID:        "111111111111",
+			PermissionSetARN: prodAdminARN,
+		})
+		m = typeText(m, "1")
+		m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+		if m.Step() != 4 {
+			t.Fatalf("step = %d, want 4", m.Step())
+		}
 		m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
 		if m.Step() != 4 || !strings.Contains(m.View(), "reason is required") {
 			t.Fatalf("step=%d view=%q, want required reason notice", m.Step(), m.View())
@@ -278,7 +303,7 @@ func TestWizardValidatesDurationAndRequiredReason(t *testing.T) {
 
 func TestWizardCancellation(t *testing.T) {
 	t.Run("ctrl+c", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{})
+		m := tui.New(testOptions(), api.CreateRequestInput{})
 		m = press(m, tea.KeyMsg{Type: tea.KeyCtrlC})
 		_, done := m.Done()
 		if !m.Cancelled() || done {
@@ -286,7 +311,7 @@ func TestWizardCancellation(t *testing.T) {
 		}
 	})
 	t.Run("esc on first step", func(t *testing.T) {
-		m := tui.New(testOptions(), tui.Prefill{})
+		m := tui.New(testOptions(), api.CreateRequestInput{})
 		m = press(m, tea.KeyMsg{Type: tea.KeyEsc})
 		if !m.Cancelled() {
 			t.Fatalf("esc at step 1 should cancel")
