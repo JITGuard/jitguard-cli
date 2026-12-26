@@ -7,6 +7,31 @@ import (
 	"strings"
 )
 
+// MaxPromotionSeconds is the access engine's authoritative 48-hour promotion cap.
+const MaxPromotionSeconds = 48 * 60 * 60
+
+var suggestionLabels = []string{
+	"5m", "10m", "15m", "30m", "45m", "1h", "90m", "2h",
+	"4h", "8h", "12h", "24h", "48h",
+}
+
+// Suggestions returns common duration labels that fit within maxSeconds, capped at MaxPromotionSeconds.
+func Suggestions(maxSeconds int) []string {
+	limit := maxSeconds
+	if limit <= 0 || limit > MaxPromotionSeconds {
+		limit = MaxPromotionSeconds
+	}
+	suggestions := make([]string, 0, len(suggestionLabels))
+	for _, label := range suggestionLabels {
+		seconds, err := Parse(label)
+		if err != nil || seconds > limit {
+			continue
+		}
+		suggestions = append(suggestions, label)
+	}
+	return suggestions
+}
+
 // Parse normalises a human duration into whole seconds, accepting bare hours, s/m/h suffixes and compounds.
 func Parse(input string) (int, error) {
 	raw := strings.TrimSpace(input)

@@ -17,7 +17,6 @@ import (
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
-	"github.com/JITGuard/jitguard-cli/internal/credstore"
 	"github.com/JITGuard/jitguard-cli/internal/testutil"
 	"github.com/JITGuard/jitguard-cli/internal/tui"
 )
@@ -228,26 +227,11 @@ func (a *requestAPI) recordUnexpected(r *http.Request) {
 	a.mu.Unlock()
 }
 
-func seedRequestCredentials(t *testing.T, h *harness) {
-	t.Helper()
-	endpoint := h.server.URL + "/api/v1/cli"
-	if err := h.store.Save(context.Background(), credstore.Credentials{
-		Endpoint:             endpoint,
-		SessionID:            testSessionID,
-		AccessToken:          testAccess,
-		RefreshToken:         testRefresh,
-		TokenType:            "Bearer",
-		AccessTokenExpiresAt: fixedNow.Add(15 * time.Minute),
-	}); err != nil {
-		t.Fatalf("seed credentials: %v", err)
-	}
-}
-
 func newRequestHarness(t *testing.T, fixture *requestAPI) *harness {
 	t.Helper()
 	fixture.t = t
 	h := newHarness(t, fixture)
-	seedRequestCredentials(t, h)
+	h.authenticate()
 	return h
 }
 

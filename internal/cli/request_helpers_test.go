@@ -16,10 +16,15 @@ import (
 // authenticate seeds a stored CLI session for the harness server's endpoint.
 func (h *harness) authenticate() {
 	h.t.Helper()
-	endpoint := h.server.URL + "/api/v1/cli"
+	h.saveCredentials(h.server.URL+"/api/v1/cli", testSessionID)
+}
+
+// saveCredentials stores a CLI session for endpoint in the harness credential store.
+func (h *harness) saveCredentials(endpoint, sessionID string) {
+	h.t.Helper()
 	err := h.store.Save(context.Background(), credstore.Credentials{
 		Endpoint:             endpoint,
-		SessionID:            testSessionID,
+		SessionID:            sessionID,
 		AccessToken:          testAccess,
 		RefreshToken:         testRefresh,
 		TokenType:            "Bearer",

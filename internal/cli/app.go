@@ -44,6 +44,12 @@ type Deps struct {
 	NewIdempotencyKey func() (string, error)
 	// RunWizard overrides the interactive request wizard (tests).
 	RunWizard WizardRunFunc
+	// NewAPIClient builds API clients (tests); nil uses api.NewClient.
+	NewAPIClient func(api.Options) (*api.Client, error)
+	// CompletionCacheDir overrides the local completion options cache directory (tests).
+	CompletionCacheDir string
+	// CompletionCacheTTL overrides how long completion options stay fresh (default 60s).
+	CompletionCacheTTL time.Duration
 }
 
 func (d Deps) withDefaults() Deps {
@@ -88,6 +94,9 @@ func (d Deps) withDefaults() Deps {
 	if d.RunWizard == nil {
 		d.RunWizard = defaultWizardRunner(d)
 	}
+	if d.NewAPIClient == nil {
+		d.NewAPIClient = api.NewClient
+	}
 	return d
 }
 
@@ -108,8 +117,11 @@ type Command struct {
 	Summary     string
 	Usage       string
 	Description string
-	Flags       func(fs *flag.FlagSet)
-	Run         func(ctx context.Context, inv *Invocation) error
+	Hidden      bool
+	// RawArgs passes arguments to Run unparsed, for commands that interpret a partial command line.
+	RawArgs bool
+	Flags   func(fs *flag.FlagSet)
+	Run     func(ctx context.Context, inv *Invocation) error
 }
 
 // App holds registered commands and the process dependencies.
@@ -119,33 +131,78 @@ type App struct {
 	order    []*Command
 }
 
+// builtinCommands is the single source of command metadata for registration, help and completion.
+func builtinCommands() []*Command {
+	return []*Command{
+		loginCommand(),
+		requestCommand(),
+		logoutCommand(),
+		devicesCommand(),
+		statusCommand(),
+		showCommand(),
+		watchCommand(),
+		historyCommand(),
+		extendCommand(),
+		endCommand(),
+		approvalsCommand(),
+		approveCommand(),
+		denyCommand(),
+		completionCommand(),
+		completeCommand(),
+		versionCommand(),
+		helpCommand(),
+	}
+}
+
 // New builds an App with the built-in commands registered.
 func New(deps Deps) *App {
 	app := &App{
 		deps:     deps.withDefaults(),
 		commands: map[string]*Command{},
 	}
-	app.register(loginCommand())
-	app.register(requestCommand())
-	app.register(logoutCommand())
-	app.register(devicesCommand())
-	app.register(statusCommand())
-	app.register(showCommand())
-	app.register(watchCommand())
-	app.register(historyCommand())
-	app.register(extendCommand())
-	app.register(endCommand())
-	app.register(approvalsCommand())
-	app.register(approveCommand())
-	app.register(denyCommand())
-	app.register(versionCommand())
-	app.register(helpCommand())
+	for _, command := range builtinCommands() {
+		app.register(command)
+	}
 	return app
 }
 
 func (a *App) register(command *Command) {
 	a.commands[command.Name] = command
 	a.order = append(a.order, command)
+}
+
+// commandCatalog is the read-only command surface shared by help and completion.
+type commandCatalog struct {
+	commands map[string]*Command
+	order    []*Command
+}
+
+func (a *App) catalog() commandCatalog {
+	return commandCatalog{commands: a.commands, order: a.order}
+}
+
+func (c commandCatalog) visible() []*Command {
+	visible := make([]*Command, 0, len(c.order))
+	for _, command := range c.order {
+		if !command.Hidden {
+			visible = append(visible, command)
+		}
+	}
+	return visible
+}
+
+func (c commandCatalog) visibleNames() []string {
+	visible := c.visible()
+	names := make([]string, 0, len(visible))
+	for _, command := range visible {
+		names = append(names, command.Name)
+	}
+	return names
+}
+
+func (c commandCatalog) isReserved(name string) bool {
+	_, ok := c.commands[name]
+	return ok
 }
 
 // GlobalOptions are parsed both before and after the subcommand name.
@@ -195,7 +252,7 @@ func (inv *Invocation) Endpoint() string {
 
 // NewClient builds the shared unauthenticated API client for this invocation.
 func (inv *Invocation) NewClient() (*api.Client, error) {
-	client, err := api.NewClient(api.Options{
+	client, err := inv.App.deps.NewAPIClient(api.Options{
 		Endpoint:   inv.Endpoint(),
 		Version:    inv.App.deps.Version,
 		HTTPClient: inv.App.deps.HTTPClient,
@@ -243,9 +300,12 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			commandArgs := make([]string, 0, len(args)-1)
 			commandArgs = append(commandArgs, args[:index]...)
 			commandArgs = append(commandArgs, args[index+1:]...)
+			if command.RawArgs {
+				return a.runRawCommand(ctx, command, commandArgs)
+			}
 			return a.runCommand(ctx, command, commandArgs)
 		}
-		if reservedCommandNames[token] {
+		if a.catalog().isReserved(token) {
 			fmt.Fprintf(a.deps.Stderr, "Error: unknown command %q\n\n", token)
 			a.printRootUsage(a.deps.Stderr)
 			return exitcode.Usage
@@ -283,19 +343,31 @@ type parsedInvocation struct {
 	reasonSet bool
 }
 
-func (a *App) parseRootFlags(args []string) (GlobalOptions, bool, string, bool, error) {
-	var globals GlobalOptions
-	var versionFlag bool
-	fs := flag.NewFlagSet("jitguard", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
+func registerRootFlags(fs *flag.FlagSet, globals *GlobalOptions) *bool {
 	globals.register(fs)
 	registerRequestFlags(fs)
-	fs.BoolVar(&versionFlag, "version", false, "print the CLI version")
+	return fs.Bool("version", false, "print the CLI version")
+}
+
+func (a *App) parseRootFlags(args []string) (GlobalOptions, bool, string, bool, error) {
+	var globals GlobalOptions
+	fs := flag.NewFlagSet("jitguard", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	versionFlag := registerRootFlags(fs, &globals)
 	if _, err := parseInterspersed(fs, args); err != nil {
 		return globals, false, "", false, err
 	}
 	reason, reasonSet := flagStringValue(fs, "reason")
-	return globals, versionFlag, reason, reasonSet, nil
+	return globals, *versionFlag, reason, reasonSet, nil
+}
+
+func (a *App) runRawCommand(ctx context.Context, command *Command, args []string) int {
+	out := NewOutput(a.deps.Stdout, a.deps.Stderr, false)
+	inv := &Invocation{App: a, Output: out, Global: &GlobalOptions{}, Args: args}
+	if err := command.Run(ctx, inv); err != nil {
+		return a.handleCommandError(out, command, err)
+	}
+	return exitcode.OK
 }
 
 func (a *App) runCommand(ctx context.Context, command *Command, args []string) int {
@@ -363,6 +435,22 @@ func flagStringValue(fs *flag.FlagSet, name string) (string, bool) {
 	return f.Value.String(), set
 }
 
+// parseFlagToken splits a flag token such as --endpoint=value into its name and inline value.
+func parseFlagToken(arg string) (name, value string, hasValue, ok bool) {
+	if !isFlagToken(arg) {
+		return "", "", false, false
+	}
+	trimmed := strings.TrimPrefix(arg, "-")
+	trimmed = strings.TrimPrefix(trimmed, "-")
+	if trimmed == "" {
+		return "", "", false, false
+	}
+	if cut := strings.IndexByte(trimmed, '='); cut >= 0 {
+		return trimmed[:cut], trimmed[cut+1:], true, true
+	}
+	return trimmed, "", false, true
+}
+
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	positionals := make([]string, 0, len(args))
 	for len(args) > 0 {
@@ -370,17 +458,11 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 		if arg == "--" {
 			return append(positionals, args[1:]...), nil
 		}
-		if arg == "-" || !strings.HasPrefix(arg, "-") || looksLikeNegativeNumber(arg) {
+		name, _, hasValue, isFlag := parseFlagToken(arg)
+		if !isFlag {
 			positionals = append(positionals, arg)
 			args = args[1:]
 			continue
-		}
-		name := strings.TrimPrefix(arg, "-")
-		name = strings.TrimPrefix(name, "-")
-		hasValue := false
-		if cut := strings.IndexByte(name, '='); cut >= 0 {
-			name = name[:cut]
-			hasValue = true
 		}
 		f := fs.Lookup(name)
 		if f == nil {
@@ -411,15 +493,9 @@ func findFirstPositional(args []string) (int, string, bool) {
 			}
 			return 0, "", false
 		}
-		if arg == "-" || !strings.HasPrefix(arg, "-") || looksLikeNegativeNumber(arg) {
+		name, _, hasValue, isFlag := parseFlagToken(arg)
+		if !isFlag {
 			return i, arg, true
-		}
-		name := strings.TrimPrefix(arg, "-")
-		name = strings.TrimPrefix(name, "-")
-		hasValue := false
-		if cut := strings.IndexByte(name, '='); cut >= 0 {
-			name = name[:cut]
-			hasValue = true
 		}
 		if hasValue || rootBoolFlag(name) {
 			continue
@@ -491,7 +567,7 @@ func (a *App) printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: jitguard [global flags] <command> [command flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
-	for _, command := range a.order {
+	for _, command := range a.catalog().visible() {
 		fmt.Fprintf(w, "  %-10s %s\n", command.Name, command.Summary)
 	}
 	fmt.Fprintln(w, "")
