@@ -41,7 +41,7 @@ var ErrNotLoggedIn = errors.New("not logged in; run `jitguard login` first")
 // ErrSessionExpired is returned when the stored CLI session can no longer be refreshed.
 var ErrSessionExpired = errors.New("your JITGuard session has expired or was revoked; run `jitguard login` again")
 
-// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401.
+// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401 or 403.
 type TokenSource interface {
 	AccessToken(ctx context.Context) (string, error)
 	Refresh(ctx context.Context) error
@@ -139,7 +139,7 @@ func (c *Client) SetTokenSource(source TokenSource) {
 	c.tokens = source
 }
 
-// Do sends an authenticated request, refreshes once on 401, and decodes JSON into out.
+// Do sends an authenticated request, refreshes once on 401 or 403, and decodes JSON into out.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
 	if c.tokens == nil {
 		return ErrNotLoggedIn
@@ -329,7 +329,8 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 		}
 	}
 
-	if response.StatusCode == http.StatusUnauthorized && opts.authenticated && !opts.retried && c.tokens != nil {
+	authRejected := response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden
+	if authRejected && opts.authenticated && !opts.retried && c.tokens != nil {
 		if err := c.tokens.Refresh(ctx); err != nil {
 			return sessionEndingError(err)
 		}
@@ -338,11 +339,15 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	}
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &APIError{
+		apiErr := &APIError{
 			StatusCode: response.StatusCode,
 			Problem:    parseProblem(responseBody),
 			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
 		}
+		if response.StatusCode == http.StatusUnauthorized && opts.authenticated {
+			return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
+		}
+		return apiErr
 	}
 
 	if out != nil {
@@ -356,9 +361,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-func isSessionEndingErrorCode(code string) bool {
+func isSessionEndingRefreshCode(code string) bool {
 	switch code {
-	case "invalid_grant", "invalid_request", "access_denied":
+	case "invalid_grant", "expired_token", "access_denied":
 		return true
 	default:
 		return false
@@ -370,7 +375,7 @@ func sessionEndingError(err error) error {
 		return err
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isSessionEndingRefreshCode(apiErr.ErrorCode()) {
 		return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
 	}
 	return err
