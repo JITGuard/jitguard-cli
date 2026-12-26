@@ -8,6 +8,7 @@
   ],
   "tagFormat": "v${version}",
   "plugins": [
+    "./scripts/semantic-release-initial-version.mjs",
     [
       "@semantic-release/commit-analyzer",
       {
@@ -35,7 +36,7 @@
     [
       "@semantic-release/exec",
       {
-        "publishCmd": "GORELEASER_CURRENT_TAG=${nextRelease.gitTag} goreleaser release --clean --skip=publish"
+        "publishCmd": "bash scripts/publish-release.sh ${nextRelease.gitTag}"
       }
     ],
     [
@@ -53,6 +54,18 @@
           },
           {
             "path": "dist/*_SHA256SUMS.sig"
+          },
+          {
+            "path": "dist/jitguard-cli-signing-key.asc"
+          },
+          {
+            "path": "dist/jitguard.rb"
+          },
+          {
+            "path": "scripts/install.sh"
+          },
+          {
+            "path": "scripts/install.ps1"
           }
         ]
       }

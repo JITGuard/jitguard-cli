@@ -1,4 +1,6 @@
 # GoReleaser builds and signs the CLI archives; semantic-release owns releases and notes.
+# scripts/publish-release.sh also exports the public signing key and renders the
+# Homebrew formula from the signed SHA256SUMS before semantic-release uploads them.
 version: 2
 
 project_name: jitguard

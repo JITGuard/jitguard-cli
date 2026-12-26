@@ -12,6 +12,8 @@ permissions:
   contents: write
   issues: write
   pull-requests: write
+  # GitHub artifact provenance attestations for the release assets.
+  attestations: write
   # OIDC: assume the shared github-actions role, then the prod DeploymentRole.
   id-token: write
 
@@ -110,6 +112,31 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
+
+      - name: Attest release artifacts
+        if: hashFiles('dist/*.zip') != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*_SHA256SUMS
+            dist/*_SHA256SUMS.sig
+            dist/jitguard-cli-signing-key.asc
+            dist/jitguard.rb
+            scripts/install.sh
+            scripts/install.ps1
+
+      - name: Publish Homebrew formula
+        if: vars.HOMEBREW_TAP_ENABLED == 'true'
+        env:
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${JITGUARD_RELEASE_TAG:-}" ]; then
+            echo "No release was published; skipping Homebrew tap update."
+            exit 0
+          fi
+          bash scripts/publish-homebrew.sh "${JITGUARD_RELEASE_TAG#v}" dist/jitguard.rb
 
       - name: Shred signing material
         if: always()

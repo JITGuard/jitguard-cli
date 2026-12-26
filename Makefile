@@ -16,9 +16,9 @@ fmt:
 release:
 	goreleaser release --clean
 
-# Build release-shaped artifacts locally without publishing.
+# Build release-shaped artifacts locally without publishing or signing.
 snapshot:
-	goreleaser release --snapshot --clean
+	goreleaser release --snapshot --clean --skip=sign
 
 # Validate the release tooling configuration.
 check:
