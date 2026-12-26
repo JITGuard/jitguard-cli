@@ -5,154 +5,119 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
 func TestShowRendersRequestAcrossLifecycle(t *testing.T) {
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	approvalExpiry := testutil.MustTime("2026-12-01T17:00:00Z")
+	startedAt := testutil.MustTime("2026-12-01T09:00:05Z")
+	expiresAt := testutil.MustTime("2026-12-01T11:30:00Z")
+	endedAt := testutil.MustTime("2026-12-01T10:30:00Z")
 	tests := []struct {
-		name         string
-		displayState string
-		build        func() map[string]any
-		want         []string
+		name    string
+		detail  api.RequestDetail
+		want    []string
+		wantNot []string
 	}{
 		{
-			name:         "checking",
-			displayState: "checking",
-			build: func() map[string]any {
-				return detailJSON("AR#life", "checking", "2026-12-01T09:00:00.000Z")
-			},
-			want: []string{"checking", "waiting for evaluation"},
+			name:   "checking",
+			detail: testutil.DetailFrom(testutil.Summary("AR#life", "checking", requestedAt)),
+			want:   []string{"checking", "waiting for evaluation"},
 		},
 		{
-			name:         "pending approval",
-			displayState: "pending_approval",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "pending_approval", "2026-12-01T09:00:00.000Z")
-				item["approvalId"] = "approval-1"
-				return item
-			},
-			want: []string{"pending approval", "waiting on approval", "Approval: approval-1", "Expires: 2026-12-01 11:00:00 UTC"},
+			name: "pending approval",
+			detail: testutil.DetailFrom(
+				pendingSummary("AR#life", requestedAt, ptrTime(approvalExpiry)),
+				testutil.WithApprovalID("approval-1"),
+			),
+			want:    []string{"pending approval", "waiting on approval", "Approval: approval-1", "Approval expiry: 2026-12-01 17:00:00 UTC"},
+			wantNot: []string{"2026-12-01 11:00:00 UTC"},
 		},
 		{
-			name:         "approved awaiting grant",
-			displayState: "approved",
-			build: func() map[string]any {
-				return detailJSON("AR#life", "approved", "2026-12-01T09:00:00.000Z")
-			},
-			want: []string{"approved", "awaiting grant"},
+			name:   "approved awaiting grant",
+			detail: testutil.DetailFrom(testutil.Summary("AR#life", "approved", requestedAt)),
+			want:   []string{"approved", "awaiting grant"},
 		},
 		{
-			name:         "granted active promotion",
-			displayState: "granted",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "granted", "2026-12-01T09:00:00.000Z")
-				item["promotionId"] = "GRANT#life"
-				item["promotion"] = map[string]any{
-					"promotionId": "GRANT#life",
-					"status":      "active",
-					"startedAt":   "2026-12-01T09:00:05.000Z",
-					"expiresAt":   "2026-12-01T11:30:00.000Z",
-				}
-				return item
-			},
-			want: []string{"granted", "Promotion: GRANT#life", "Status: active", "Expires: 2026-12-01 11:30:00 UTC"},
+			name: "granted active promotion",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "granted", requestedAt, testutil.WithPromotion(
+					testutil.Promotion("GRANT#life", "active", startedAt, testutil.WithPromotionExpiresAt(expiresAt)),
+				)),
+				testutil.WithPromotionID("GRANT#life"),
+			),
+			want: []string{"granted — Promotion active", "Promotion: GRANT#life", "Status: active", "Expires: 2026-12-01 11:30:00 UTC"},
 		},
 		{
-			name:         "ended completed promotion",
-			displayState: "granted",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "granted", "2026-12-01T09:00:00.000Z")
-				item["promotionId"] = "GRANT#life"
-				item["promotion"] = map[string]any{
-					"promotionId": "GRANT#life",
-					"status":      "completed",
-					"startedAt":   "2026-12-01T09:00:05.000Z",
-					"expiresAt":   "2026-12-01T11:30:00.000Z",
-					"endedAt":     "2026-12-01T10:30:00.000Z",
-					"endReason":   "expired",
-				}
-				return item
-			},
-			want: []string{"ended", "Status: completed", "Ended: 2026-12-01 10:30:00 UTC", "Reason code: expired"},
+			name: "ended completed promotion",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "granted", requestedAt, testutil.WithPromotion(
+					testutil.Promotion(
+						"GRANT#life",
+						"completed",
+						startedAt,
+						testutil.WithPromotionExpiresAt(expiresAt),
+						testutil.WithPromotionEndedAt(endedAt),
+						testutil.WithPromotionEndReason("expired"),
+					),
+				)),
+				testutil.WithPromotionID("GRANT#life"),
+			),
+			want: []string{"ended — Promotion completed", "Status: completed", "Ended: 2026-12-01 10:30:00 UTC", "Reason code: expired"},
 		},
 		{
-			name:         "ended cancelled promotion",
-			displayState: "granted",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "granted", "2026-12-01T09:00:00.000Z")
-				item["promotionId"] = "GRANT#life"
-				item["promotion"] = map[string]any{
-					"promotionId": "GRANT#life",
-					"status":      "cancelled",
-					"startedAt":   "2026-12-01T09:00:05.000Z",
-					"endedAt":     "2026-12-01T09:20:00.000Z",
-					"endReason":   "cancelled",
-				}
-				return item
-			},
-			want: []string{"ended", "Status: cancelled", "Reason code: cancelled"},
+			name: "ended cancelled promotion",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "granted", requestedAt, testutil.WithPromotion(
+					testutil.Promotion(
+						"GRANT#life",
+						"cancelled",
+						startedAt,
+						testutil.WithPromotionEndedAt(testutil.MustTime("2026-12-01T09:20:00Z")),
+						testutil.WithPromotionEndReason("cancelled"),
+					),
+				)),
+				testutil.WithPromotionID("GRANT#life"),
+			),
+			want: []string{"ended — Promotion cancelled", "Status: cancelled", "Ended: 2026-12-01 09:20:00 UTC", "Reason code: cancelled"},
 		},
 		{
-			name:         "denied",
-			displayState: "denied",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "denied", "2026-12-01T09:00:00.000Z")
-				item["reasonCode"] = "policy_denied"
-				item["resolvedAt"] = "2026-12-01T09:00:01.000Z"
-				return item
-			},
-			want: []string{"denied", "Outcome: denied", "Reason code: policy_denied"},
+			name: "denied",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "denied", requestedAt, testutil.WithReasonCode("policy_denied")),
+				testutil.WithResolvedAt(testutil.MustTime("2026-12-01T09:00:01Z")),
+			),
+			want: []string{"denied", "Outcome: denied", "Reason code: policy_denied", "Resolved: 2026-12-01 09:00:01 UTC"},
 		},
 		{
-			name:         "rejected",
-			displayState: "rejected",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "rejected", "2026-12-01T09:00:00.000Z")
-				item["reasonCode"] = "management_account_unsupported"
-				return item
-			},
+			name: "rejected",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "rejected", requestedAt, testutil.WithReasonCode("management_account_unsupported")),
+			),
 			want: []string{"rejected", "Outcome: rejected", "Reason code: management_account_unsupported"},
 		},
 		{
-			name:         "failed",
-			displayState: "failed",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "failed", "2026-12-01T09:00:00.000Z")
-				item["reasonCode"] = "sso_error"
-				return item
-			},
+			name: "failed",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "failed", requestedAt, testutil.WithReasonCode("sso_error")),
+			),
 			want: []string{"failed", "Outcome: failed", "Reason code: sso_error"},
 		},
 		{
-			name:         "expired",
-			displayState: "expired",
-			build: func() map[string]any {
-				item := detailJSON("AR#life", "expired", "2026-12-01T09:00:00.000Z")
-				item["reasonCode"] = "approval_expired"
-				return item
-			},
+			name: "expired",
+			detail: testutil.DetailFrom(
+				testutil.Summary("AR#life", "expired", requestedAt, testutil.WithReasonCode("approval_expired")),
+			),
 			want: []string{"expired", "Outcome: expired", "Reason code: approval_expired"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			body := tt.build()
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet {
-					t.Errorf("method = %s, want GET", r.Method)
-				}
-				if r.Header.Get("Authorization") != "Bearer "+testAccess {
-					t.Errorf("Authorization = %q, want bearer token", r.Header.Get("Authorization"))
-				}
-				if r.URL.Path != "/api/v1/cli/requests/AR#life" {
-					t.Errorf("path = %q, want /api/v1/cli/requests/AR#life", r.URL.Path)
-				}
-				if !strings.Contains(r.RequestURI, "AR%23life") {
-					t.Errorf("RequestURI = %q, want escaped AR%%23life", r.RequestURI)
-				}
-				if _, present := r.URL.Query()["waitSeconds"]; present {
-					t.Errorf("show must not send waitSeconds: %q", r.RequestURI)
-				}
-				writeJSON(w, http.StatusOK, body, nil)
+			handler := getRequestDetailHandler(t, "AR#life", "", func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusOK, tt.detail, nil)
 			})
 			h := newHarness(t, handler)
 			h.authenticate()
@@ -177,107 +142,183 @@ func TestShowRendersRequestAcrossLifecycle(t *testing.T) {
 					t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
 				}
 			}
+			for _, unwanted := range tt.wantNot {
+				if strings.Contains(stdout, unwanted) {
+					t.Fatalf("stdout = %q, must not contain %q", stdout, unwanted)
+				}
+			}
 		})
 	}
 }
 
-func TestShowJSONOutputMatchesContract(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		item := detailJSON("AR#life", "granted", "2026-12-01T09:00:00.000Z")
-		item["requesterDisplayName"] = "Ada Lovelace"
-		item["promotionId"] = "GRANT#life"
-		item["promotion"] = map[string]any{
-			"promotionId": "GRANT#life",
-			"status":      "cancelled",
-			"startedAt":   "2026-12-01T09:00:05.000Z",
-			"endedAt":     "2026-12-01T09:20:00.000Z",
-			"endReason":   "cancelled",
-		}
-		writeJSON(w, http.StatusOK, item, nil)
+func TestShowPendingApprovalWithoutExpiryShowsPlaceholder(t *testing.T) {
+	handler := getRequestDetailHandler(t, "AR#life", "", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, testutil.DetailFrom(
+			pendingSummary("AR#life", testutil.MustTime("2026-12-01T09:00:00Z"), nil),
+			testutil.WithApprovalID("approval-1"),
+		), nil)
 	})
 	h := newHarness(t, handler)
 	h.authenticate()
-	// Flags after the positional id are accepted too.
+	code := h.run("show", "AR#life", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "Approval expiry: unknown") {
+		t.Fatalf("stdout = %q, want approval expiry placeholder", stdout)
+	}
+	if strings.Contains(stdout, "2026-12-01 11:00:00 UTC") {
+		t.Fatalf("stdout = %q, must not derive approval expiry from durationSeconds", stdout)
+	}
+}
+
+func TestShowJSONOutputMatchesContract(t *testing.T) {
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	detail := testutil.DetailFrom(
+		testutil.Summary("AR#life", "granted", requestedAt, testutil.WithPromotion(
+			testutil.Promotion(
+				"GRANT#life",
+				"cancelled",
+				testutil.MustTime("2026-12-01T09:00:05Z"),
+				testutil.WithPromotionEndedAt(testutil.MustTime("2026-12-01T09:20:00Z")),
+				testutil.WithPromotionEndReason("cancelled"),
+			),
+		)),
+		testutil.WithRequesterDisplayName("Ada Lovelace"),
+		testutil.WithPromotionID("GRANT#life"),
+	)
+	handler := getRequestDetailHandler(t, "AR#life", "", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, detail, nil)
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
 	code := h.run("show", "AR#life", "--json", "--endpoint", h.server.URL)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
-	var body map[string]any
+	var body api.RequestDetail
 	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
 		t.Fatalf("stdout = %q is not valid JSON: %v", h.stdout.String(), err)
 	}
-	if body["accessRequestId"] != "AR#life" || body["displayState"] != "granted" || body["requesterDisplayName"] != "Ada Lovelace" {
-		t.Fatalf("json body = %v", body)
+	if body.AccessRequestID != "AR#life" || body.DisplayState != "granted" || body.RequesterDisplayName != "Ada Lovelace" {
+		t.Fatalf("json body = %+v", body)
 	}
-	promotion, ok := body["promotion"].(map[string]any)
-	if !ok || promotion["status"] != "cancelled" || promotion["endReason"] != "cancelled" {
-		t.Fatalf("promotion json = %v", body["promotion"])
+	if body.Promotion == nil || body.Promotion.Status != "cancelled" || body.Promotion.EndReason != "cancelled" {
+		t.Fatalf("promotion json = %+v", body.Promotion)
 	}
 	if h.stdout.String() == "" || strings.Contains(h.stdout.String(), "Access request AR#life\n") {
 		t.Fatalf("json stdout = %q, want only JSON", h.stdout.String())
 	}
 }
 
-func TestShowUnknownAndForeignIDsFailClearly(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeProblem(w, http.StatusNotFound, "not_found", "Access request not found.")
+func TestShowPendingJSONIncludesApprovalExpiry(t *testing.T) {
+	detail := testutil.DetailFrom(
+		pendingSummary("AR#life", testutil.MustTime("2026-12-01T09:00:00Z"), ptrTime(testutil.MustTime("2026-12-01T17:00:00Z"))),
+		testutil.WithApprovalID("approval-1"),
+	)
+	handler := getRequestDetailHandler(t, "AR#life", "", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, detail, nil)
 	})
 	h := newHarness(t, handler)
 	h.authenticate()
-	for _, id := range []string{"AR#unknown", "AR#someone-elses"} {
-		code := h.run("show", id, "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("show %s exit code = %d, want 1; stderr=%q", id, code, h.stderr.String())
-		}
-		stderr := h.stderr.String()
-		if !strings.Contains(stderr, id) || !strings.Contains(stderr, "was not found") {
-			t.Fatalf("show %s stderr = %q, want clear not-found error", id, stderr)
-		}
-		if h.stdout.Len() != 0 {
-			t.Fatalf("show %s stdout = %q, want empty", id, h.stdout.String())
-		}
+	code := h.run("show", "AR#life", "--json", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	var body api.RequestDetail
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("stdout = %q is not valid JSON: %v", h.stdout.String(), err)
+	}
+	if body.ApprovalExpiresAt == nil || !body.ApprovalExpiresAt.Equal(testutil.MustTime("2026-12-01T17:00:00Z")) {
+		t.Fatalf("approvalExpiresAt = %v, want 17:00 UTC", body.ApprovalExpiresAt)
 	}
 }
 
-func TestShowAPIAndUsageErrors(t *testing.T) {
-	t.Run("api failure", func(t *testing.T) {
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeProblem(w, http.StatusServiceUnavailable, "service_unavailable", "Try again shortly.")
+func TestShowUnknownAndForeignIDsFailClearly(t *testing.T) {
+	for _, id := range []string{"AR#unknown", "AR#someone-elses"} {
+		t.Run(id, func(t *testing.T) {
+			handler := getRequestDetailHandler(t, id, "", func(w http.ResponseWriter, r *http.Request) {
+				writeProblem(w, http.StatusNotFound, "not_found", "Access request not found.")
+			})
+			h := newHarness(t, handler)
+			h.authenticate()
+			code := h.run("show", id, "--endpoint", h.server.URL)
+			if code != 1 {
+				t.Fatalf("show %s exit code = %d, want 1; stderr=%q", id, code, h.stderr.String())
+			}
+			stderr := h.stderr.String()
+			if !strings.Contains(stderr, id) || !strings.Contains(stderr, "was not found") {
+				t.Fatalf("show %s stderr = %q, want clear not-found error", id, stderr)
+			}
+			if h.stdout.Len() != 0 {
+				t.Fatalf("show %s stdout = %q, want empty", id, h.stdout.String())
+			}
 		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("show", "AR#evt-1", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "could not load access request AR#evt-1") || !strings.Contains(h.stderr.String(), "Try again shortly.") {
-			t.Fatalf("stderr = %q, want clear API failure", h.stderr.String())
-		}
-	})
+	}
+}
 
-	t.Run("missing id", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("show")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "show requires exactly one access request id") {
-			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
-		}
+func TestShowAPIErrorIsClear(t *testing.T) {
+	handler := getRequestDetailHandler(t, "AR#evt-1", "", func(w http.ResponseWriter, r *http.Request) {
+		writeProblem(w, http.StatusServiceUnavailable, "service_unavailable", "Try again shortly.")
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("show", "AR#evt-1", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "could not load access request AR#evt-1") || !strings.Contains(h.stderr.String(), "Try again shortly.") {
+		t.Fatalf("stderr = %q, want clear API failure", h.stderr.String())
+	}
+}
 
-	t.Run("extra args", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("show", "AR#one", "extra")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "show requires exactly one access request id") {
-			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
-		}
+func TestShowRequiresExactlyOneID(t *testing.T) {
+	tests := [][]string{
+		{"show"},
+		{"show", "AR#one", "extra"},
+	}
+	for _, args := range tests {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			h := newHarness(t, noServerHandler(t))
+			code := h.run(args...)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+			}
+			if !strings.Contains(h.stderr.String(), "show requires exactly one access request id") {
+				t.Fatalf("stderr = %q, want usage error", h.stderr.String())
+			}
+		})
+	}
+}
+
+func TestShowRejectsMalformedFlagPrefix(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("show", "AR#life", "---json")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "bad flag syntax") {
+		t.Fatalf("stderr = %q, want malformed flag error", h.stderr.String())
+	}
+}
+
+func TestShowAcceptsSingleDashLongFlagsAfterPositional(t *testing.T) {
+	detail := testutil.DetailFrom(testutil.Summary("AR#life", "checking", testutil.MustTime("2026-12-01T09:00:00Z")))
+	handler := getRequestDetailHandler(t, "AR#life", "", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, detail, nil)
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("show", "AR#life", "-endpoint", h.server.URL, "-json")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	var body api.RequestDetail
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("stdout = %q is not valid JSON: %v", h.stdout.String(), err)
+	}
+	if body.AccessRequestID != "AR#life" {
+		t.Fatalf("body = %+v", body)
+	}
 }

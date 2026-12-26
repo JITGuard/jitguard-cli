@@ -69,19 +69,21 @@ jitguard history [--all]
 ```
 
 - `status` lists your Access requests waiting on approval (id, account,
-  permission set, waiting since, expiry and "waiting on approval") followed by
-  your active Promotions (account, permission set, remaining time and expiry).
-  Pending requests show the requested window expiry (`requestedAt +
-  durationSeconds`); the CLI read API does not currently expose the separate
-  Approval-record expiry timestamp.
+  permission set, waiting since, approval expiry and "waiting on approval")
+  followed by your active Promotions (account, permission set, remaining time
+  and expiry). The pending approval expiry comes from `approvalExpiresAt` (the
+  linked pending Approval record's own expiry); when the server omits it the
+  CLI shows `unknown`.
 - `show <id>` prints one Access request across its lifecycle with the same
   `accessRequestId`: checking, pending approval, approved, granted, or ended,
-  including Promotion status, expiry and reason code when terminal.
+  including the approval expiry while pending approval (or `unknown` when not
+  yet reported), Promotion status, expiry and reason code when terminal.
 - `watch <id>` long-polls `GET /api/v1/cli/requests/{accessRequestId}` with
-  `waitSeconds=20` until a terminal display state, printing each view (and
-  re-issuing the wait when it elapses on an intermediate state). Ctrl-C stops
-  watching immediately without cancelling or mutating the request and exits
-  with the conventional interrupt code `130`.
+  `waitSeconds=20` until a terminal display state, printing a view only when
+  the state or detail changes (and re-issuing the wait when it elapses on an
+  unchanged or intermediate view). Ctrl-C stops watching immediately without
+  cancelling or mutating the request and exits with the conventional interrupt
+  code `130`.
 - `history` lists terminal outcomes newest first — denied, rejected, expired
   and failed Access requests plus ended (completed or cancelled) Promotions —
   with reason codes. It follows server pagination (`nextCursor`) to show the
@@ -90,8 +92,9 @@ jitguard history [--all]
 All four commands support `--json` on stdout while warnings and errors stay on
 stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
 `show` returns the request detail, `watch` writes one JSON request view per
-line, and `history` returns `{"items":[],"nextCursor":null}`. Unknown or foreign
-ids fail with a generic `not_found` error and exit code `1`.
+changed view, and `history` returns `{"items":[],"nextCursor":null}`. Unknown
+or foreign ids print a generic `access request <id> was not found` error and
+exit code `1`.
 
 ## Compatibility
 

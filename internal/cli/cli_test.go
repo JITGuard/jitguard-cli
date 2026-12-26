@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 	"github.com/zalando/go-keyring"
@@ -166,44 +167,68 @@ func writeJSON(w http.ResponseWriter, status int, body any, headers map[string]s
 	}
 }
 
-func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+func writeProblemWithHeaders(w http.ResponseWriter, status int, code, detail string, headers map[string]string) {
+	for key, value := range headers {
+		w.Header().Set(key, value)
+	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"type":      "https://api.jitguard.com/problems/test",
-		"title":     http.StatusText(status),
-		"status":    status,
-		"detail":    detail,
-		"error":     code,
-		"requestId": "req-test",
+	_ = json.NewEncoder(w).Encode(api.Problem{
+		Type:      "https://api.jitguard.com/problems/test",
+		Title:     http.StatusText(status),
+		Status:    status,
+		Detail:    detail,
+		Error:     code,
+		RequestID: "req-test",
 	})
 }
 
-func deviceBody(deviceCode, userCode, phrase string) map[string]any {
-	return map[string]any{
-		"deviceCode":          deviceCode,
-		"userCode":            userCode,
-		"phrase":              phrase,
-		"expiresInSeconds":    120,
-		"pollIntervalSeconds": 2,
-		"expiresAt":           "2026-12-01T10:02:00.000Z",
+func writeProblem(w http.ResponseWriter, status int, code, detail string) {
+	writeProblemWithHeaders(w, status, code, detail, nil)
+}
+
+func deviceBody(deviceCode, userCode, phrase string) api.DeviceAuthorizationResponse {
+	return api.DeviceAuthorizationResponse{
+		DeviceCode:          deviceCode,
+		UserCode:            userCode,
+		Phrase:              phrase,
+		ExpiresInSeconds:    120,
+		PollIntervalSeconds: 2,
+		ExpiresAt:           time.Date(2026, 12, 1, 10, 2, 0, 0, time.UTC),
 	}
 }
 
-func tokenBody(sessionID string) map[string]any {
-	return map[string]any{
-		"accessToken":          testAccess,
-		"refreshToken":         testRefresh,
-		"tokenType":            "Bearer",
-		"accessTokenExpiresAt": "2026-12-01T10:15:00.000Z",
-		"expiresInSeconds":     900,
-		"sessionId":            sessionID,
+func tokenBody(sessionID string) api.TokenResponse {
+	return api.TokenResponse{
+		AccessToken:          testAccess,
+		RefreshToken:         testRefresh,
+		TokenType:            "Bearer",
+		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
+		ExpiresInSeconds:     900,
+		SessionID:            sessionID,
 	}
 }
 
-func decodeBody(t *testing.T, r *http.Request) map[string]any {
+type tokenRequestBody struct {
+	GrantType    string `json:"grantType"`
+	DeviceCode   string `json:"deviceCode,omitempty"`
+	RefreshToken string `json:"refreshToken,omitempty"`
+}
+
+type loginEvent struct {
+	Event         string `json:"event"`
+	UserCode      string `json:"userCode"`
+	Phrase        string `json:"phrase"`
+	Instruction   string `json:"instruction"`
+	SessionID     string `json:"sessionId"`
+	ExpiresAt     string `json:"expiresAt"`
+	Reason        string `json:"reason"`
+	ReissueNumber int    `json:"reissueNumber"`
+}
+
+func decodeJSON[T any](t *testing.T, r *http.Request) T {
 	t.Helper()
-	var body map[string]any
+	var body T
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		t.Errorf("decode request body: %v", err)
 	}
@@ -214,8 +239,8 @@ type loginRecorder struct {
 	mu             sync.Mutex
 	deviceCalls    int
 	tokenCalls     int
-	deviceBodies   []map[string]any
-	tokenBodies    []map[string]any
+	deviceBodies   []api.DeviceAuthorizationRequest
+	tokenBodies    []tokenRequestBody
 	userAgents     []string
 	versionHeaders []string
 }
@@ -228,27 +253,24 @@ func newApprovalHandler(t *testing.T, pendingPolls int) (http.Handler, *loginRec
 		rec.userAgents = append(rec.userAgents, r.Header.Get("User-Agent"))
 		rec.versionHeaders = append(rec.versionHeaders, r.Header.Get("X-JitGuard-CLI-Version"))
 		rec.mu.Unlock()
-		headers := map[string]string{
-			"X-JitGuard-CLI-Latest-Version":  testVersion,
-			"X-JitGuard-CLI-Minimum-Version": testVersion,
-		}
+		headers := versionHeaders(testVersion, testVersion)
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
-			body := decodeBody(t, r)
+			body := decodeJSON[api.DeviceAuthorizationRequest](t, r)
 			rec.mu.Lock()
 			rec.deviceCalls++
 			rec.deviceBodies = append(rec.deviceBodies, body)
 			rec.mu.Unlock()
 			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), headers)
 		case "/api/v1/cli/auth/token":
-			body := decodeBody(t, r)
+			body := decodeJSON[tokenRequestBody](t, r)
 			rec.mu.Lock()
 			rec.tokenCalls++
 			call := rec.tokenCalls
 			rec.tokenBodies = append(rec.tokenBodies, body)
 			rec.mu.Unlock()
 			if call <= pendingPolls {
-				writeProblem(w, http.StatusBadRequest, "authorization_pending", "The enrolment is still awaiting confirmation")
+				writeProblemWithHeaders(w, http.StatusBadRequest, "authorization_pending", "The enrolment is still awaiting confirmation", headers)
 				return
 			}
 			writeJSON(w, http.StatusOK, tokenBody(testSessionID), headers)
@@ -268,23 +290,23 @@ func TestLoginEnrolsDeviceAndPollsUntilApproval(t *testing.T) {
 	}
 	rec.mu.Lock()
 	devices, tokens := rec.deviceCalls, rec.tokenCalls
-	deviceBodies := append([]map[string]any(nil), rec.deviceBodies...)
-	tokenBodies := append([]map[string]any(nil), rec.tokenBodies...)
+	deviceBodies := append([]api.DeviceAuthorizationRequest(nil), rec.deviceBodies...)
+	tokenBodies := append([]tokenRequestBody(nil), rec.tokenBodies...)
 	userAgents := append([]string(nil), rec.userAgents...)
 	versionHeaders := append([]string(nil), rec.versionHeaders...)
 	rec.mu.Unlock()
 	if devices != 1 || tokens != 2 {
 		t.Fatalf("device calls = %d, token calls = %d, want 1 and 2", devices, tokens)
 	}
-	if len(deviceBodies) != 1 || deviceBodies[0]["deviceLabel"] != "laptop-1" || deviceBodies[0]["platform"] != "linux/amd64" || deviceBodies[0]["cliVersion"] != testVersion {
-		t.Fatalf("device request bodies = %v", deviceBodies)
+	if len(deviceBodies) != 1 || deviceBodies[0].DeviceLabel != "laptop-1" || deviceBodies[0].Platform != "linux/amd64" || deviceBodies[0].CLIVersion != testVersion {
+		t.Fatalf("device request bodies = %+v", deviceBodies)
 	}
 	if len(tokenBodies) != 2 {
-		t.Fatalf("token bodies = %v, want 2 polls", tokenBodies)
+		t.Fatalf("token bodies = %+v, want 2 polls", tokenBodies)
 	}
 	for i, got := range tokenBodies {
-		if got["grantType"] != "device_code" || got["deviceCode"] != testDevice {
-			t.Fatalf("token poll %d body = %v", i, got)
+		if got.GrantType != "device_code" || got.DeviceCode != testDevice {
+			t.Fatalf("token poll %d body = %+v", i, got)
 		}
 	}
 	sleeps := h.sleeper.durations()
@@ -355,13 +377,13 @@ func TestLoginPrintsEnrolmentInstructionAndSuccessWithoutLeakingTokens(t *testin
 func TestLoginSlowDownBacksOffByFiveSeconds(t *testing.T) {
 	var mu sync.Mutex
 	tokenCalls := 0
-	var tokenBodies []map[string]any
+	var tokenBodies []tokenRequestBody
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
 			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
 		case "/api/v1/cli/auth/token":
-			body := decodeBody(t, r)
+			body := decodeJSON[tokenRequestBody](t, r)
 			mu.Lock()
 			tokenCalls++
 			call := tokenCalls
@@ -386,8 +408,8 @@ func TestLoginSlowDownBacksOffByFiveSeconds(t *testing.T) {
 	if tokens != 2 {
 		t.Fatalf("token calls = %d, want 2", tokens)
 	}
-	if len(tokenBodies) != 2 || tokenBodies[0]["deviceCode"] != testDevice || tokenBodies[1]["deviceCode"] != testDevice {
-		t.Fatalf("token bodies = %v, want same device code", tokenBodies)
+	if len(tokenBodies) != 2 || tokenBodies[0].DeviceCode != testDevice || tokenBodies[1].DeviceCode != testDevice {
+		t.Fatalf("token bodies = %+v, want same device code", tokenBodies)
 	}
 	sleeps := h.sleeper.durations()
 	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 7*time.Second {
@@ -402,13 +424,13 @@ func TestLoginExpiryReissuesAndReprintsNewCode(t *testing.T) {
 	var mu sync.Mutex
 	deviceCalls := 0
 	tokenCalls := 0
-	var deviceBodies []map[string]any
+	var deviceBodies []api.DeviceAuthorizationRequest
 	userCodes := []string{"AAAA-AAAA", "BBBB-BBBB"}
 	phrases := []string{"first-phrase-here", "second-phrase-here"}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
-			body := decodeBody(t, r)
+			body := decodeJSON[api.DeviceAuthorizationRequest](t, r)
 			mu.Lock()
 			call := deviceCalls
 			deviceCalls++
@@ -440,7 +462,7 @@ func TestLoginExpiryReissuesAndReprintsNewCode(t *testing.T) {
 		t.Fatalf("device calls = %d, token calls = %d, want 2 and 2", devices, tokens)
 	}
 	if len(deviceBodies) != 2 || !reflect.DeepEqual(deviceBodies[0], deviceBodies[1]) {
-		t.Fatalf("device request bodies = %v, want identical metadata on reissue", deviceBodies)
+		t.Fatalf("device request bodies = %+v, want identical metadata on reissue", deviceBodies)
 	}
 	if !reflect.DeepEqual(h.sleeper.durations(), []time.Duration{2 * time.Second, 2 * time.Second}) {
 		t.Fatalf("sleeps = %v, want one interval per poll", h.sleeper.durations())
@@ -537,19 +559,14 @@ func TestLoginVersionWarningGoesToStderrAndKeepsJSONClean(t *testing.T) {
 	newHandler := func() http.Handler {
 		tokenCalls := 0
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			headers := map[string]string{
-				"X-JitGuard-CLI-Latest-Version":  "0.2.0",
-				"X-JitGuard-CLI-Minimum-Version": "0.1.0",
-			}
+			headers := versionHeaders("0.2.0", "0.1.0")
 			switch r.URL.Path {
 			case "/api/v1/cli/auth/device":
 				writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), headers)
 			case "/api/v1/cli/auth/token":
 				tokenCalls++
 				if tokenCalls == 1 {
-					w.Header().Set("X-JitGuard-CLI-Latest-Version", "0.2.0")
-					w.Header().Set("X-JitGuard-CLI-Minimum-Version", "0.1.0")
-					writeProblem(w, http.StatusBadRequest, "authorization_pending", "still pending")
+					writeProblemWithHeaders(w, http.StatusBadRequest, "authorization_pending", "still pending", headers)
 					return
 				}
 				writeJSON(w, http.StatusOK, tokenBody(testSessionID), headers)
@@ -585,19 +602,19 @@ func TestLoginVersionWarningGoesToStderrAndKeepsJSONClean(t *testing.T) {
 		if len(lines) != 2 {
 			t.Fatalf("stdout JSON lines = %d, want 2: %q", len(lines), h.stdout.String())
 		}
-		var events []map[string]any
+		var events []loginEvent
 		for _, line := range lines {
-			var event map[string]any
+			var event loginEvent
 			if err := json.Unmarshal([]byte(line), &event); err != nil {
 				t.Fatalf("stdout line is not valid JSON: %q: %v", line, err)
 			}
 			events = append(events, event)
 		}
-		if events[0]["event"] != "device_authorization" || events[0]["userCode"] != testUserCode || events[0]["phrase"] != testPhrase || events[0]["instruction"] != "/jit enroll "+testUserCode {
-			t.Fatalf("first JSON event = %v", events[0])
+		if events[0].Event != "device_authorization" || events[0].UserCode != testUserCode || events[0].Phrase != testPhrase || events[0].Instruction != "/jit enroll "+testUserCode {
+			t.Fatalf("first JSON event = %+v", events[0])
 		}
-		if events[1]["event"] != "logged_in" || events[1]["sessionId"] != testSessionID {
-			t.Fatalf("second JSON event = %v", events[1])
+		if events[1].Event != "logged_in" || events[1].SessionID != testSessionID {
+			t.Fatalf("second JSON event = %+v", events[1])
 		}
 		stdout := h.stdout.String()
 		if strings.Contains(stdout, testAccess) || strings.Contains(stdout, testRefresh) {
@@ -623,7 +640,6 @@ func TestLoginHTTP426PrintsUpgradeInstructionAndExitsNonZero(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/problem+json")
 				if tt.failToken && r.URL.Path == "/api/v1/cli/auth/device" {
 					writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), nil)
 					return
@@ -632,9 +648,13 @@ func TestLoginHTTP426PrintsUpgradeInstructionAndExitsNonZero(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
-				w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
-				w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
-				writeProblem(w, http.StatusUpgradeRequired, "cli_version_unsupported", "JITGuard CLI 0.1.0 is below the minimum supported version 1.0.0. Upgrade the CLI to continue.")
+				writeProblemWithHeaders(
+					w,
+					http.StatusUpgradeRequired,
+					"cli_version_unsupported",
+					"JITGuard CLI 0.1.0 is below the minimum supported version 1.0.0. Upgrade the CLI to continue.",
+					versionHeaders("1.2.0", "1.0.0"),
+				)
 			})
 			h := newHarness(t, handler)
 			code := h.run("login", "--endpoint", h.server.URL)
@@ -658,9 +678,13 @@ func TestLoginHTTP426PrintsUpgradeInstructionAndExitsNonZero(t *testing.T) {
 
 	t.Run("json mode keeps stdout empty", func(t *testing.T) {
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
-			w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
-			writeProblem(w, http.StatusUpgradeRequired, "cli_version_unsupported", "below minimum")
+			writeProblemWithHeaders(
+				w,
+				http.StatusUpgradeRequired,
+				"cli_version_unsupported",
+				"below minimum",
+				versionHeaders("1.2.0", "1.0.0"),
+			)
 		})
 		h := newHarness(t, handler)
 		code := h.run("--json", "login", "--endpoint", h.server.URL)
@@ -915,33 +939,55 @@ func TestLoginInterruptedExitCode(t *testing.T) {
 	}
 }
 
-func TestVersionCommandAndGlobalFlags(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("server must not be called for version: %s", r.URL.Path)
-	})
-	h := newHarness(t, handler)
-
-	if code := h.run("version"); code != 0 || strings.TrimSpace(h.stdout.String()) != "jitguard "+testVersion {
+func TestVersionCommand(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("version")
+	if code != 0 || strings.TrimSpace(h.stdout.String()) != "jitguard "+testVersion {
 		t.Fatalf("version: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	if code := h.run("--json", "version"); code != 0 {
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", h.stderr.String())
+	}
+}
+
+func TestVersionCommandJSON(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("--json", "version")
+	if code != 0 {
 		t.Fatalf("json version: code=%d stderr=%q", code, h.stderr.String())
 	}
-	var body map[string]any
+	var body struct {
+		Version string `json:"version"`
+	}
 	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
 		t.Fatalf("version --json stdout = %q: %v", h.stdout.String(), err)
 	}
-	if body["version"] != testVersion {
-		t.Fatalf("version JSON = %v", body)
+	if body.Version != testVersion {
+		t.Fatalf("version JSON = %+v", body)
 	}
-	if code := h.run("help"); code != 0 || !strings.Contains(h.stdout.String(), "login") {
-		t.Fatalf("help: code=%d stdout=%q", code, h.stdout.String())
+}
+
+func TestHelpListsCommands(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("help")
+	if code != 0 || !strings.Contains(h.stdout.String(), "login") {
+		t.Fatalf("help: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	if code := h.run("--help"); code != 0 || !strings.Contains(h.stdout.String(), "Usage: jitguard") {
-		t.Fatalf("--help: code=%d stdout=%q", code, h.stdout.String())
+}
+
+func TestHelpFlagPrintsRootUsage(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("--help")
+	if code != 0 || !strings.Contains(h.stdout.String(), "Usage: jitguard") {
+		t.Fatalf("--help: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	if code := h.run("login", "--help"); code != 0 || !strings.Contains(h.stdout.String(), "jitguard login") {
-		t.Fatalf("login --help: code=%d stdout=%q", code, h.stdout.String())
+}
+
+func TestLoginHelpPrintsCommandUsage(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("login", "--help")
+	if code != 0 || !strings.Contains(h.stdout.String(), "jitguard login") {
+		t.Fatalf("login --help: code=%d stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
 }
 

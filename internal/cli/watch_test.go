@@ -1,19 +1,22 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
 type watchResponse struct {
-	detail  map[string]any
+	detail  api.RequestDetail
 	status  int
 	problem string
 }
@@ -22,24 +25,11 @@ func newWatchHandler(t *testing.T, responses []watchResponse) (http.Handler, fun
 	t.Helper()
 	var mu sync.Mutex
 	calls := 0
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := getRequestDetailHandler(t, "AR#watch", "20", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		call := calls
 		calls++
 		mu.Unlock()
-		if r.Method != http.MethodGet {
-			t.Errorf("method = %s, want GET", r.Method)
-		}
-		if r.URL.Path != "/api/v1/cli/requests/AR#watch" {
-			t.Errorf("path = %q, want /api/v1/cli/requests/AR#watch", r.URL.Path)
-		}
-		if !strings.Contains(r.RequestURI, "AR%23watch") {
-			t.Errorf("RequestURI = %q, want escaped id", r.RequestURI)
-		}
-		if r.Header.Get("Authorization") != "Bearer "+testAccess {
-			t.Errorf("Authorization = %q, want bearer token", r.Header.Get("Authorization"))
-		}
-		requireQuery(t, r, "waitSeconds", "20")
 		if call >= len(responses) {
 			t.Errorf("unexpected extra watch call %d", call+1)
 			http.Error(w, "unexpected", http.StatusInternalServerError)
@@ -60,17 +50,23 @@ func newWatchHandler(t *testing.T, responses []watchResponse) (http.Handler, fun
 }
 
 func watchLifecycleResponses() []watchResponse {
-	pending := detailJSON("AR#watch", "pending_approval", "2026-12-01T09:00:00.000Z")
-	pending["approvalId"] = "approval-1"
-	approved := detailJSON("AR#watch", "approved", "2026-12-01T09:00:00.000Z")
-	granted := detailJSON("AR#watch", "granted", "2026-12-01T09:00:00.000Z")
-	granted["promotionId"] = "GRANT#watch"
-	granted["promotion"] = map[string]any{
-		"promotionId": "GRANT#watch",
-		"status":      "active",
-		"startedAt":   "2026-12-01T09:00:05.000Z",
-		"expiresAt":   "2026-12-01T11:30:00.000Z",
-	}
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	pending := testutil.DetailFrom(
+		pendingSummary("AR#watch", requestedAt, ptrTime(testutil.MustTime("2026-12-01T17:00:00Z"))),
+		testutil.WithApprovalID("approval-1"),
+	)
+	approved := testutil.DetailFrom(testutil.Summary("AR#watch", "approved", requestedAt))
+	granted := testutil.DetailFrom(
+		testutil.Summary("AR#watch", "granted", requestedAt, testutil.WithPromotion(
+			testutil.Promotion(
+				"GRANT#watch",
+				"active",
+				testutil.MustTime("2026-12-01T09:00:05Z"),
+				testutil.WithPromotionExpiresAt(testutil.MustTime("2026-12-01T11:30:00Z")),
+			),
+		)),
+		testutil.WithPromotionID("GRANT#watch"),
+	)
 	return []watchResponse{
 		{detail: pending},
 		{detail: approved},
@@ -103,14 +99,24 @@ func TestWatchLongPollsUntilTerminalAndPrintsTransitions(t *testing.T) {
 	if pendingAt > approvedAt || approvedAt > grantedAt {
 		t.Fatalf("stdout = %q, want views in transition order", stdout)
 	}
-	for _, want := range []string{"AR#watch", "Prod (267047063437)", "JitGuard-Admin", "Expires: 2026-12-01 11:30:00 UTC", "Ctrl-C"} {
+	for _, want := range []string{
+		"AR#watch",
+		"Prod (267047063437)",
+		"JitGuard-Admin",
+		"Approval expiry: 2026-12-01 17:00:00 UTC",
+		"Expires: 2026-12-01 11:30:00 UTC",
+		"Ctrl-C",
+	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
 		}
 	}
+	if strings.Contains(stdout, "Approval expiry: 2026-12-01 11:00:00 UTC") {
+		t.Fatalf("stdout = %q, must not derive approval expiry from durationSeconds", stdout)
+	}
 }
 
-func TestWatchJSONEmitsEachView(t *testing.T) {
+func TestWatchJSONEmitsEachChangedView(t *testing.T) {
 	handler, callCount := newWatchHandler(t, watchLifecycleResponses())
 	h := newHarness(t, handler)
 	h.authenticate()
@@ -127,20 +133,21 @@ func TestWatchJSONEmitsEachView(t *testing.T) {
 		t.Fatalf("json lines = %d, want 3: %q", len(lines), h.stdout.String())
 	}
 	wantStates := []string{"pending_approval", "approved", "granted"}
+	views := make([]api.RequestDetail, len(lines))
 	for i, line := range lines {
-		var body map[string]any
-		if err := json.Unmarshal([]byte(line), &body); err != nil {
+		if err := json.Unmarshal([]byte(line), &views[i]); err != nil {
 			t.Fatalf("line %d is not valid JSON: %q: %v", i, line, err)
 		}
-		if body["accessRequestId"] != "AR#watch" || body["displayState"] != wantStates[i] {
-			t.Fatalf("line %d = %v, want AR#watch state %s", i, body, wantStates[i])
+		if views[i].AccessRequestID != "AR#watch" || views[i].DisplayState != wantStates[i] {
+			t.Fatalf("line %d = %+v, want AR#watch state %s", i, views[i], wantStates[i])
 		}
-		if i == 2 {
-			promotion, ok := body["promotion"].(map[string]any)
-			if !ok || promotion["status"] != "active" || promotion["promotionId"] != "GRANT#watch" {
-				t.Fatalf("final json = %v", body)
-			}
-		}
+	}
+	if views[0].ApprovalExpiresAt == nil || !views[0].ApprovalExpiresAt.Equal(testutil.MustTime("2026-12-01T17:00:00Z")) {
+		t.Fatalf("pending approvalExpiresAt = %v, want 17:00 UTC", views[0].ApprovalExpiresAt)
+	}
+	promotion := views[2].Promotion
+	if promotion == nil || promotion.Status != "active" || promotion.PromotionID != "GRANT#watch" {
+		t.Fatalf("final json = %+v", views[2])
 	}
 	if strings.Contains(h.stdout.String(), "Watching") || strings.Contains(h.stdout.String(), "Ctrl-C") {
 		t.Fatalf("human text leaked into JSON stdout: %q", h.stdout.String())
@@ -150,15 +157,19 @@ func TestWatchJSONEmitsEachView(t *testing.T) {
 	}
 }
 
-func TestWatchPrintsLatestViewWhenWaitElapsesAndReissues(t *testing.T) {
-	pending := detailJSON("AR#watch", "pending_approval", "2026-12-01T09:00:00.000Z")
-	granted := detailJSON("AR#watch", "granted", "2026-12-01T09:00:00.000Z")
-	granted["promotion"] = map[string]any{
-		"promotionId": "GRANT#watch",
-		"status":      "active",
-		"startedAt":   "2026-12-01T09:00:05.000Z",
-		"expiresAt":   "2026-12-01T11:30:00.000Z",
-	}
+func TestWatchSkipsUnchangedPendingViewAndReissuesWait(t *testing.T) {
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	pending := testutil.DetailFrom(pendingSummary("AR#watch", requestedAt, nil))
+	granted := testutil.DetailFrom(
+		testutil.Summary("AR#watch", "granted", requestedAt, testutil.WithPromotion(
+			testutil.Promotion(
+				"GRANT#watch",
+				"active",
+				testutil.MustTime("2026-12-01T09:00:05Z"),
+				testutil.WithPromotionExpiresAt(testutil.MustTime("2026-12-01T11:30:00Z")),
+			),
+		)),
+	)
 	handler, callCount := newWatchHandler(t, []watchResponse{
 		{detail: pending},
 		{detail: pending},
@@ -175,17 +186,98 @@ func TestWatchPrintsLatestViewWhenWaitElapsesAndReissues(t *testing.T) {
 		t.Fatalf("watch calls = %d, want 3 (elapsed wait re-issued)", callCount())
 	}
 	stdout := h.stdout.String()
-	if got := strings.Count(stdout, "pending approval — waiting on approval"); got != 2 {
-		t.Fatalf("pending view printed %d times, want 2 (initial + elapsed wait): %q", got, stdout)
+	if got := strings.Count(stdout, "pending approval — waiting on approval"); got != 1 {
+		t.Fatalf("pending view printed %d times, want 1: %q", got, stdout)
+	}
+	if got := strings.Count(stdout, "Watching AR#watch"); got != 1 {
+		t.Fatalf("watch header printed %d times, want 1: %q", got, stdout)
 	}
 	if !strings.Contains(stdout, "granted — Promotion active") {
 		t.Fatalf("stdout = %q, want final granted transition", stdout)
 	}
 }
 
+func TestWatchJSONSkipsUnchangedViews(t *testing.T) {
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	pending := testutil.DetailFrom(pendingSummary("AR#watch", requestedAt, nil))
+	granted := testutil.DetailFrom(testutil.Summary("AR#watch", "granted", requestedAt))
+	handler, callCount := newWatchHandler(t, []watchResponse{
+		{detail: pending},
+		{detail: pending},
+		{detail: granted},
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+
+	code := h.run("watch", "AR#watch", "--json", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if callCount() != 3 {
+		t.Fatalf("watch calls = %d, want 3 (elapsed wait re-issued)", callCount())
+	}
+	lines := nonEmptyLines(h.stdout.String())
+	if len(lines) != 2 {
+		t.Fatalf("json lines = %d, want 2 changed views: %q", len(lines), h.stdout.String())
+	}
+	var states []string
+	for _, line := range lines {
+		var body api.RequestDetail
+		if err := json.Unmarshal([]byte(line), &body); err != nil {
+			t.Fatalf("line is not valid JSON: %q: %v", line, err)
+		}
+		states = append(states, body.DisplayState)
+	}
+	if strings.Join(states, ",") != "pending_approval,granted" {
+		t.Fatalf("json states = %v, want pending_approval,granted", states)
+	}
+}
+
+func TestWatchPrintsViewWhenDetailChangesWithinSameState(t *testing.T) {
+	requestedAt := testutil.MustTime("2026-12-01T09:00:00Z")
+	first := testutil.DetailFrom(
+		pendingSummary("AR#watch", requestedAt, ptrTime(testutil.MustTime("2026-12-01T17:00:00Z"))),
+	)
+	second := testutil.DetailFrom(pendingSummary("AR#watch", requestedAt, nil))
+	denied := testutil.DetailFrom(testutil.Summary(
+		"AR#watch",
+		"denied",
+		requestedAt,
+		testutil.WithReasonCode("policy_denied"),
+	))
+	handler, callCount := newWatchHandler(t, []watchResponse{
+		{detail: first},
+		{detail: second},
+		{detail: denied},
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+
+	code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if callCount() != 3 {
+		t.Fatalf("watch calls = %d, want 3", callCount())
+	}
+	stdout := h.stdout.String()
+	if got := strings.Count(stdout, "pending approval — waiting on approval"); got != 2 {
+		t.Fatalf("pending view printed %d times, want 2: %q", got, stdout)
+	}
+	for _, want := range []string{"Approval expiry: 2026-12-01 17:00:00 UTC", "Approval expiry: unknown", "denied", "Reason code: policy_denied"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
+		}
+	}
+}
+
 func TestWatchStopsOnTerminalOutcome(t *testing.T) {
-	denied := detailJSON("AR#watch", "denied", "2026-12-01T09:00:00.000Z")
-	denied["reasonCode"] = "policy_denied"
+	denied := testutil.DetailFrom(testutil.Summary(
+		"AR#watch",
+		"denied",
+		testutil.MustTime("2026-12-01T09:00:00Z"),
+		testutil.WithReasonCode("policy_denied"),
+	))
 	handler, callCount := newWatchHandler(t, []watchResponse{{detail: denied}})
 	h := newHarness(t, handler)
 	h.authenticate()
@@ -203,69 +295,62 @@ func TestWatchStopsOnTerminalOutcome(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestWatchCtrlCDetachesWithoutCancellingRequest(t *testing.T) {
-	var mu sync.Mutex
-	calls := 0
-	methods := []string{}
-	secondStarted := make(chan struct{})
-	requestCancelled := make(chan struct{})
-	var secondOnce sync.Once
-	var cancelOnce sync.Once
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		calls++
-		call := calls
-		methods = append(methods, r.Method)
-		mu.Unlock()
-		if call == 1 {
-			writeJSON(w, http.StatusOK, detailJSON("AR#watch", "pending_approval", "2026-12-01T09:00:00.000Z"), nil)
-			return
-		}
-		secondOnce.Do(func() { close(secondStarted) })
-		<-r.Context().Done()
-		cancelOnce.Do(func() { close(requestCancelled) })
-	})
-	h := newHarness(t, handler)
-	h.authenticate()
-	h.deps.Stdout = &h.stdout
-	h.deps.Stderr = &h.stderr
+	pending := testutil.DetailFrom(pendingSummary(
+		"AR#watch",
+		testutil.MustTime("2026-12-01T09:00:00Z"),
+		nil,
+	))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	done := make(chan int, 1)
-	go func() {
-		done <- cli.New(h.deps).Run(ctx, []string{"watch", "AR#watch", "--endpoint", h.server.URL})
-	}()
-
-	select {
-	case <-secondStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("watch never issued the second long-poll")
-	}
-	cancel()
-	select {
-	case code := <-done:
-		if code != 130 {
-			t.Fatalf("exit code = %d, want 130; stderr=%q", code, h.stderr.String())
+	calls := 0
+	methods := []string{}
+	requestContextCanceled := false
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		methods = append(methods, req.Method)
+		if calls == 1 {
+			body, err := json.Marshal(pending)
+			if err != nil {
+				t.Errorf("marshal pending view: %v", err)
+				return nil, err
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(body)),
+				Request:    req,
+			}, nil
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("watch did not detach promptly after Ctrl-C")
+		cancel()
+		<-req.Context().Done()
+		requestContextCanceled = true
+		return nil, req.Context().Err()
+	})
+	h := newHarness(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h.authenticate()
+	h.deps.HTTPClient = &http.Client{Transport: transport}
+	h.deps.Stdout = &h.stdout
+	h.deps.Stderr = &h.stderr
+
+	code := cli.New(h.deps).Run(ctx, []string{"watch", "AR#watch", "--endpoint", h.server.URL})
+	if code != 130 {
+		t.Fatalf("exit code = %d, want 130; stderr=%q", code, h.stderr.String())
 	}
-	select {
-	case <-requestCancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("watch did not cancel its in-flight HTTP request context")
+	if calls != 2 {
+		t.Fatalf("watch calls = %d, want 2", calls)
 	}
-	mu.Lock()
-	gotCalls := calls
-	gotMethods := append([]string(nil), methods...)
-	mu.Unlock()
-	if gotCalls != 2 {
-		t.Fatalf("watch calls = %d, want 2", gotCalls)
-	}
-	for i, method := range gotMethods {
+	for i, method := range methods {
 		if method != http.MethodGet {
 			t.Fatalf("call %d method = %q, want GET only (detach must not mutate/cancel the request)", i+1, method)
 		}
+	}
+	if !requestContextCanceled {
+		t.Fatal("watch did not cancel its in-flight HTTP request context")
 	}
 	stdout := h.stdout.String()
 	if !strings.Contains(stdout, "AR#watch") || !strings.Contains(stdout, "pending approval") {
@@ -273,106 +358,91 @@ func TestWatchCtrlCDetachesWithoutCancellingRequest(t *testing.T) {
 	}
 }
 
-func TestWatchErrorsAndExitCodes(t *testing.T) {
-	t.Run("not found", func(t *testing.T) {
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeProblem(w, http.StatusNotFound, "not_found", "Access request not found.")
+func TestWatchNotFound(t *testing.T) {
+	handler := getRequestDetailHandler(t, "AR#watch", "20", func(w http.ResponseWriter, r *http.Request) {
+		writeProblem(w, http.StatusNotFound, "not_found", "Access request not found.")
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "AR#watch") || !strings.Contains(h.stderr.String(), "was not found") {
+		t.Fatalf("stderr = %q, want clear not-found error", h.stderr.String())
+	}
+	if h.stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty on not-found", h.stdout.String())
+	}
+}
+
+func TestWatchAPIErrorIsClear(t *testing.T) {
+	handler := getRequestDetailHandler(t, "AR#watch", "20", func(w http.ResponseWriter, r *http.Request) {
+		writeProblem(w, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "could not watch access request AR#watch") {
+		t.Fatalf("stderr = %q, want action context", h.stderr.String())
+	}
+	if h.stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty on API failure", h.stdout.String())
+	}
+}
+
+func TestWatch426ExitsUpgradeRequired(t *testing.T) {
+	handler := getRequestDetailHandler(t, "AR#watch", "20", func(w http.ResponseWriter, r *http.Request) {
+		writeProblemWithHeaders(
+			w,
+			http.StatusUpgradeRequired,
+			"cli_version_unsupported",
+			"below minimum",
+			versionHeaders("1.2.0", "1.0.0"),
+		)
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("watch", "AR#watch", "--json", "--endpoint", h.server.URL)
+	if code != 4 {
+		t.Fatalf("exit code = %d, want 4; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "minimum supported version 1.0.0") || !strings.Contains(h.stderr.String(), "Upgrade") {
+		t.Fatalf("stderr = %q, want upgrade instruction", h.stderr.String())
+	}
+	if h.stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty in JSON mode on refusal", h.stdout.String())
+	}
+}
+
+func TestWatchNotLoggedIn(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("watch", "AR#watch")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "not logged in") {
+		t.Fatalf("stderr = %q, want not logged in error", h.stderr.String())
+	}
+}
+
+func TestWatchRequiresExactlyOneID(t *testing.T) {
+	for _, args := range [][]string{
+		{"watch"},
+		{"watch", "AR#one", "extra"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			h := newHarness(t, noServerHandler(t))
+			code := h.run(args...)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+			}
+			if !strings.Contains(h.stderr.String(), "watch requires exactly one access request id") {
+				t.Fatalf("stderr = %q, want usage error", h.stderr.String())
+			}
 		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "AR#watch") || !strings.Contains(h.stderr.String(), "was not found") {
-			t.Fatalf("stderr = %q, want clear not-found error", h.stderr.String())
-		}
-		if h.stdout.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty on not-found", h.stdout.String())
-		}
-	})
-
-	t.Run("api failure", func(t *testing.T) {
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeProblem(w, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "could not watch access request AR#watch") {
-			t.Fatalf("stderr = %q, want action context", h.stderr.String())
-		}
-		if h.stdout.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty on API failure", h.stdout.String())
-		}
-	})
-
-	t.Run("upgrade required", func(t *testing.T) {
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/problem+json")
-			w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
-			w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
-			w.WriteHeader(http.StatusUpgradeRequired)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"title":  "Upgrade Required",
-				"status": 426,
-				"error":  "cli_version_unsupported",
-				"detail": "below minimum",
-			})
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("watch", "AR#watch", "--json", "--endpoint", h.server.URL)
-		if code != 4 {
-			t.Fatalf("exit code = %d, want 4; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "minimum supported version 1.0.0") || !strings.Contains(h.stderr.String(), "Upgrade") {
-			t.Fatalf("stderr = %q, want upgrade instruction", h.stderr.String())
-		}
-		if h.stdout.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty in JSON mode on refusal", h.stdout.String())
-		}
-	})
-
-	t.Run("not logged in", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called without credentials")
-		}))
-		code := h.run("watch", "AR#watch", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "not logged in") {
-			t.Fatalf("stderr = %q, want not logged in error", h.stderr.String())
-		}
-	})
-
-	t.Run("missing id", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("watch")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "watch requires exactly one access request id") {
-			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
-		}
-	})
-
-	t.Run("extra args", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("watch", "AR#one", "extra")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "watch requires exactly one access request id") {
-			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
-		}
-	})
+	}
 }

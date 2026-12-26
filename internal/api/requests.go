@@ -32,6 +32,7 @@ type RequestSummary struct {
 	PermissionSetARN  string            `json:"permissionSetArn"`
 	PermissionSetName string            `json:"permissionSetName"`
 	RequestedAt       time.Time         `json:"requestedAt"`
+	ApprovalExpiresAt *time.Time        `json:"approvalExpiresAt,omitempty"`
 	DurationSeconds   int               `json:"durationSeconds"`
 	Reason            string            `json:"reason"`
 	State             string            `json:"state"`
@@ -89,8 +90,7 @@ func (c *Client) ListRequests(ctx context.Context, opts ListRequestsOptions) (*R
 	return &page, nil
 }
 
-// GetRequest fetches one of the caller's Access requests. When waitSeconds is positive
-// the server holds the read for up to that bounded wait (capped at 20s server-side).
+// GetRequest fetches one request, long-polling up to waitSeconds when positive.
 func (c *Client) GetRequest(ctx context.Context, accessRequestID string, waitSeconds int) (*RequestDetail, error) {
 	if strings.TrimSpace(accessRequestID) == "" {
 		return nil, errors.New("access request id is required")

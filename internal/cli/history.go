@@ -2,11 +2,11 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"strings"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/requeststate"
 )
 
 // historyDefaultLimit is the minimum number of recent terminal outcomes shown without --all.
@@ -28,11 +28,6 @@ func historyCommand() *Command {
 			return runHistory(ctx, inv, all)
 		},
 	}
-}
-
-type historyResult struct {
-	Items      []api.RequestSummary `json:"items"`
-	NextCursor *string              `json:"nextCursor"`
 }
 
 func runHistory(ctx context.Context, inv *Invocation, all bool) error {
@@ -63,73 +58,42 @@ func runHistory(ctx context.Context, inv *Invocation, all bool) error {
 	return nil
 }
 
-func loadHistory(ctx context.Context, client *api.Client, all bool) (historyResult, error) {
-	result := historyResult{Items: make([]api.RequestSummary, 0)}
+func loadHistory(ctx context.Context, client *api.Client, all bool) (api.RequestsPage, error) {
+	result := api.RequestsPage{Items: make([]api.RequestSummary, 0)}
 	limit := listPageSize
 	if !all {
 		limit = historyDefaultLimit
 	}
-	seen := map[string]bool{}
-	cursor := ""
-	for {
-		if seen[cursor] {
-			return historyResult{}, errors.New("pagination cursor did not advance")
-		}
-		seen[cursor] = true
-		page, err := client.ListRequests(ctx, api.ListRequestsOptions{
-			Limit:  limit,
-			Cursor: cursor,
-		})
-		if err != nil {
-			return historyResult{}, err
-		}
-		for _, item := range page.Items {
-			if isHistoryOutcome(item) {
-				result.Items = append(result.Items, item)
-			}
-		}
+	err := paginateRequests(ctx, client, api.ListRequestsOptions{Limit: limit}, func(page *api.RequestsPage) (bool, error) {
+		result.Items = append(result.Items, requeststate.FilterHistory(page.Items)...)
 		next := ""
 		if page.NextCursor != nil {
 			next = strings.TrimSpace(*page.NextCursor)
 		}
 		if all {
-			if next == "" {
-				return result, nil
-			}
-			cursor = next
-			continue
+			return next == "", nil
 		}
 		if len(result.Items) >= historyDefaultLimit || next == "" {
 			if next != "" {
 				result.NextCursor = &next
 			}
-			return result, nil
+			return true, nil
 		}
-		cursor = next
+		return false, nil
+	})
+	if err != nil {
+		return api.RequestsPage{}, err
 	}
-}
-
-func isHistoryOutcome(item api.RequestSummary) bool {
-	switch item.DisplayState {
-	case "denied", "rejected", "failed", "expired":
-		return true
-	case "granted":
-		if item.Promotion == nil {
-			return false
-		}
-		return item.Promotion.Status == "completed" || item.Promotion.Status == "cancelled"
-	default:
-		return false
-	}
+	return result, nil
 }
 
 func historyLine(item api.RequestSummary) string {
 	parts := []string{
 		formatTimestamp(item.RequestedAt),
 		item.AccessRequestID,
-		historyOutcomeLabel(item),
+		requeststate.HistoryOutcomeLabel(item),
 	}
-	if code := historyReasonCode(item); code != "" {
+	if code := requeststate.HistoryReasonCode(item); code != "" {
 		parts = append(parts, "reason code: "+code)
 	}
 	parts = append(parts, accountLabel(item.AccountName, item.AccountID), permissionSetLabel(item.PermissionSetName, item.PermissionSetARN))
@@ -137,32 +101,4 @@ func historyLine(item api.RequestSummary) string {
 		parts = append(parts, "ended "+formatTimestamp(*item.Promotion.EndedAt))
 	}
 	return strings.Join(parts, "  ")
-}
-
-func historyOutcomeLabel(item api.RequestSummary) string {
-	switch item.DisplayState {
-	case "denied", "rejected", "failed", "expired":
-		return item.DisplayState
-	case "granted":
-		if item.Promotion == nil {
-			return "granted"
-		}
-		switch item.Promotion.Status {
-		case "completed":
-			return "ended (Promotion completed)"
-		case "cancelled":
-			return "ended (Promotion cancelled)"
-		default:
-			return "granted (Promotion " + item.Promotion.Status + ")"
-		}
-	default:
-		return item.DisplayState
-	}
-}
-
-func historyReasonCode(item api.RequestSummary) string {
-	if item.Promotion != nil && item.Promotion.EndReason != "" {
-		return item.Promotion.EndReason
-	}
-	return item.ReasonCode
 }

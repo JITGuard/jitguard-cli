@@ -7,42 +7,97 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
-func TestHistoryListsTerminalOutcomesNewestFirst(t *testing.T) {
-	denied := summaryJSON("AR#denied", "denied", "2026-12-01T10:08:00.000Z")
-	denied["reasonCode"] = "policy_denied"
-	rejected := summaryJSON("AR#rejected", "rejected", "2026-12-01T10:06:00.000Z")
-	rejected["reasonCode"] = "management_account_unsupported"
-	failed := summaryJSON("AR#failed", "failed", "2026-12-01T10:04:00.000Z")
-	failed["reasonCode"] = "sso_error"
-	expired := summaryJSON("AR#expired", "expired", "2026-12-01T10:02:00.000Z")
-	expired["reasonCode"] = "approval_expired"
-
-	items := []map[string]any{
-		activePromotion("AR#active-new", "GRANT#active-new", "2026-12-01T10:10:00.000Z", "2026-12-01T12:10:00.000Z"),
-		summaryJSON("AR#pending", "pending_approval", "2026-12-01T10:09:00.000Z"),
-		denied,
-		endedPromotion("AR#completed", "GRANT#completed", "completed", "2026-12-01T10:07:00.000Z", "2026-12-01T10:07:05.000Z", "2026-12-01T11:00:00.000Z", "2026-12-01T10:30:00.000Z", "expired"),
-		rejected,
-		endedPromotion("AR#cancelled", "GRANT#cancelled", "cancelled", "2026-12-01T10:05:00.000Z", "2026-12-01T10:05:05.000Z", "2026-12-01T11:00:00.000Z", "2026-12-01T10:15:00.000Z", "cancelled"),
-		failed,
-		activePromotion("AR#active-old", "GRANT#active-old", "2026-12-01T10:03:00.000Z", "2026-12-01T12:03:00.000Z"),
-		expired,
-		summaryJSON("AR#checking", "checking", "2026-12-01T10:01:00.000Z"),
-		summaryJSON("AR#approved", "approved", "2026-12-01T10:00:00.000Z"),
+func historyTerminalPage(prefix string, count int) []api.RequestSummary {
+	items := make([]api.RequestSummary, 0, count)
+	for i := 0; i < count; i++ {
+		items = append(items, testutil.Summary(
+			fmt.Sprintf("AR#%s-%02d", prefix, i),
+			"denied",
+			testutil.MustTime("2026-12-01T10:00:00Z"),
+			testutil.WithReasonCode("policy_denied"),
+		))
 	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/cli/requests" {
-			t.Errorf("request = %s %s, want GET /api/v1/cli/requests", r.Method, r.URL.Path)
-		}
-		if r.Header.Get("Authorization") != "Bearer "+testAccess {
-			t.Errorf("Authorization = %q, want bearer token", r.Header.Get("Authorization"))
-		}
+	return items
+}
+
+type historyPage struct {
+	items []api.RequestSummary
+	next  *string
+}
+
+func newHistoryPaginationHandler(t *testing.T, pages map[string]historyPage) (http.Handler, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	seen := []string{}
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
 		if _, present := r.URL.Query()["status"]; present {
 			t.Errorf("history must not send a status filter: %q", r.RequestURI)
 		}
-		writeRequestsPage(w, items, nil)
+		cursor := r.URL.Query().Get("cursor")
+		mu.Lock()
+		seen = append(seen, cursor)
+		mu.Unlock()
+		page, ok := pages[cursor]
+		if !ok {
+			t.Errorf("unexpected cursor %q", cursor)
+			writeRequestsPage(w, api.RequestsPage{})
+			return
+		}
+		writeRequestsPage(w, api.RequestsPage{Items: page.items, NextCursor: page.next})
+	})
+	return handler, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+func TestHistoryListsTerminalOutcomesNewestFirst(t *testing.T) {
+	denied := testutil.Summary("AR#denied", "denied", testutil.MustTime("2026-12-01T10:08:00Z"), testutil.WithReasonCode("policy_denied"))
+	rejected := testutil.Summary("AR#rejected", "rejected", testutil.MustTime("2026-12-01T10:06:00Z"), testutil.WithReasonCode("management_account_unsupported"))
+	failed := testutil.Summary("AR#failed", "failed", testutil.MustTime("2026-12-01T10:04:00Z"), testutil.WithReasonCode("sso_error"))
+	expired := testutil.Summary("AR#expired", "expired", testutil.MustTime("2026-12-01T10:02:00Z"), testutil.WithReasonCode("approval_expired"))
+	items := []api.RequestSummary{
+		activeSummary("AR#active-new", "GRANT#active-new", testutil.MustTime("2026-12-01T10:10:00Z"), testutil.MustTime("2026-12-01T12:10:00Z")),
+		pendingSummary("AR#pending", testutil.MustTime("2026-12-01T10:09:00Z"), nil),
+		denied,
+		endedSummary(
+			"AR#completed",
+			"GRANT#completed",
+			"completed",
+			testutil.MustTime("2026-12-01T10:07:00Z"),
+			testutil.MustTime("2026-12-01T10:07:05Z"),
+			testutil.MustTime("2026-12-01T11:00:00Z"),
+			testutil.MustTime("2026-12-01T10:30:00Z"),
+			"expired",
+		),
+		rejected,
+		endedSummary(
+			"AR#cancelled",
+			"GRANT#cancelled",
+			"cancelled",
+			testutil.MustTime("2026-12-01T10:05:00Z"),
+			testutil.MustTime("2026-12-01T10:05:05Z"),
+			testutil.MustTime("2026-12-01T11:00:00Z"),
+			testutil.MustTime("2026-12-01T10:15:00Z"),
+			"cancelled",
+		),
+		failed,
+		activeSummary("AR#active-old", "GRANT#active-old", testutil.MustTime("2026-12-01T10:03:00Z"), testutil.MustTime("2026-12-01T12:03:00Z")),
+		expired,
+		testutil.Summary("AR#checking", "checking", testutil.MustTime("2026-12-01T10:01:00Z")),
+		testutil.Summary("AR#approved", "approved", testutil.MustTime("2026-12-01T10:00:00Z")),
+	}
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if _, present := r.URL.Query()["status"]; present {
+			t.Errorf("history must not send a status filter: %q", r.RequestURI)
+		}
+		writeRequestsPage(w, api.RequestsPage{Items: items})
 	})
 	h := newHarness(t, handler)
 	h.authenticate()
@@ -85,306 +140,289 @@ func TestHistoryListsTerminalOutcomesNewestFirst(t *testing.T) {
 	}
 }
 
-func TestHistoryPaginationAndAllFlag(t *testing.T) {
-	terminalPage := func(prefix string, count int, start int) []map[string]any {
-		items := make([]map[string]any, 0, count)
-		for i := 0; i < count; i++ {
-			item := summaryJSON(fmt.Sprintf("AR#%s-%02d", prefix, i), "denied", "2026-12-01T10:00:00.000Z")
-			item["reasonCode"] = "policy_denied"
-			items = append(items, item)
-		}
-		return items
+func TestHistoryDefaultStopsAtRecentTerminalOutcomesAndHintsAll(t *testing.T) {
+	handler, cursors := newHistoryPaginationHandler(t, map[string]historyPage{
+		"":         {items: historyTerminalPage("p1", 25), next: testutil.StringPtr("cursor-2")},
+		"cursor-2": {items: historyTerminalPage("p2", 2)},
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "AR#p1-00") || !strings.Contains(stdout, "AR#p1-24") {
+		t.Fatalf("stdout = %q, want first page terminal outcomes", stdout)
+	}
+	if strings.Contains(stdout, "AR#p2-") {
+		t.Fatalf("stdout = %q, default history should stop after recent page", stdout)
+	}
+	if !strings.Contains(stdout, "history --all") {
+		t.Fatalf("stdout = %q, want --all hint", stdout)
+	}
+	if got := cursors(); len(got) != 1 || got[0] != "" {
+		t.Fatalf("cursors requested = %v, want only initial page", got)
+	}
+}
 
-	newPaginationHandler := func(t *testing.T, pages map[string]struct {
-		items []map[string]any
-		next  any
-	}) (http.Handler, func() []string) {
-		t.Helper()
-		var mu sync.Mutex
-		seen := []string{}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			cursor := r.URL.Query().Get("cursor")
-			mu.Lock()
-			seen = append(seen, cursor)
-			mu.Unlock()
-			page, ok := pages[cursor]
-			if !ok {
-				t.Errorf("unexpected cursor %q", cursor)
-				writeRequestsPage(w, nil, nil)
-				return
-			}
-			writeRequestsPage(w, page.items, page.next)
-		})
-		return handler, func() []string {
-			mu.Lock()
-			defer mu.Unlock()
-			return append([]string(nil), seen...)
+func TestHistoryAllFollowsNextCursorThroughEveryPage(t *testing.T) {
+	handler, cursors := newHistoryPaginationHandler(t, map[string]historyPage{
+		"":         {items: historyTerminalPage("p1", 25), next: testutil.StringPtr("cursor-2")},
+		"cursor-2": {items: historyTerminalPage("p2", 2)},
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--all", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{"AR#p1-00", "AR#p1-24", "AR#p2-00", "AR#p2-01"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
 		}
 	}
-
-	t.Run("default stops at recent terminal outcomes and hints --all", func(t *testing.T) {
-		handler, cursors := newPaginationHandler(t, map[string]struct {
-			items []map[string]any
-			next  any
-		}{
-			"":         {items: terminalPage("p1", 25, 0), next: "cursor-2"},
-			"cursor-2": {items: terminalPage("p2", 2, 25), next: nil},
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("history", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		stdout := h.stdout.String()
-		if !strings.Contains(stdout, "AR#p1-00") || !strings.Contains(stdout, "AR#p1-24") {
-			t.Fatalf("stdout = %q, want first page terminal outcomes", stdout)
-		}
-		if strings.Contains(stdout, "AR#p2-") {
-			t.Fatalf("stdout = %q, default history should stop after recent page", stdout)
-		}
-		if !strings.Contains(stdout, "history --all") {
-			t.Fatalf("stdout = %q, want --all hint", stdout)
-		}
-		if got := cursors(); len(got) != 1 || got[0] != "" {
-			t.Fatalf("cursors requested = %v, want only initial page", got)
-		}
-	})
-
-	t.Run("all follows nextCursor through every page", func(t *testing.T) {
-		handler, cursors := newPaginationHandler(t, map[string]struct {
-			items []map[string]any
-			next  any
-		}{
-			"":         {items: terminalPage("p1", 25, 0), next: "cursor-2"},
-			"cursor-2": {items: terminalPage("p2", 2, 25), next: nil},
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("history", "--all", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		stdout := h.stdout.String()
-		for _, want := range []string{"AR#p1-00", "AR#p1-24", "AR#p2-00", "AR#p2-01"} {
-			if !strings.Contains(stdout, want) {
-				t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
-			}
-		}
-		if strings.Contains(stdout, "history --all") {
-			t.Fatalf("stdout = %q, --all should not hint itself", stdout)
-		}
-		if got := cursors(); len(got) != 2 || got[0] != "" || got[1] != "cursor-2" {
-			t.Fatalf("cursors requested = %v, want [\"\" cursor-2]", got)
-		}
-	})
-
-	t.Run("short page continues following cursor", func(t *testing.T) {
-		handler, cursors := newPaginationHandler(t, map[string]struct {
-			items []map[string]any
-			next  any
-		}{
-			"":         {items: terminalPage("p1", 2, 0), next: "cursor-2"},
-			"cursor-2": {items: terminalPage("p2", 2, 2), next: nil},
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("history", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		stdout := h.stdout.String()
-		for _, want := range []string{"AR#p1-00", "AR#p1-01", "AR#p2-00", "AR#p2-01"} {
-			if !strings.Contains(stdout, want) {
-				t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
-			}
-		}
-		if got := cursors(); len(got) != 2 || got[0] != "" || got[1] != "cursor-2" {
-			t.Fatalf("cursors requested = %v, want [\"\" cursor-2]", got)
-		}
-	})
+	if strings.Contains(stdout, "history --all") {
+		t.Fatalf("stdout = %q, --all should not hint itself", stdout)
+	}
+	if got := cursors(); len(got) != 2 || got[0] != "" || got[1] != "cursor-2" {
+		t.Fatalf("cursors requested = %v, want [\"\" cursor-2]", got)
+	}
 }
 
-func TestHistoryJSONOutput(t *testing.T) {
-	t.Run("all returns every terminal outcome and null nextCursor", func(t *testing.T) {
-		denied := summaryJSON("AR#denied", "denied", "2026-12-01T10:08:00.000Z")
-		denied["reasonCode"] = "policy_denied"
-		completed := endedPromotion("AR#completed", "GRANT#completed", "completed", "2026-12-01T10:07:00.000Z", "2026-12-01T10:07:05.000Z", "2026-12-01T11:00:00.000Z", "2026-12-01T10:30:00.000Z", "expired")
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("cursor") == "" {
-				writeRequestsPage(w, []map[string]any{denied, summaryJSON("AR#pending", "pending_approval", "2026-12-01T10:06:00.000Z")}, "cursor-2")
-				return
-			}
-			if r.URL.Query().Get("cursor") != "cursor-2" {
-				t.Errorf("unexpected cursor %q", r.URL.Query().Get("cursor"))
-			}
-			writeRequestsPage(w, []map[string]any{completed}, nil)
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("history", "--all", "--json", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		var body struct {
-			Items      []map[string]any `json:"items"`
-			NextCursor any              `json:"nextCursor"`
-		}
-		if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
-			t.Fatalf("stdout = %q is not valid JSON: %v", h.stdout.String(), err)
-		}
-		if body.NextCursor != nil {
-			t.Fatalf("nextCursor = %v, want null", body.NextCursor)
-		}
-		if len(body.Items) != 2 || body.Items[0]["accessRequestId"] != "AR#denied" || body.Items[1]["accessRequestId"] != "AR#completed" {
-			t.Fatalf("items = %v", body.Items)
-		}
-		if body.Items[0]["reasonCode"] != "policy_denied" {
-			t.Fatalf("denied item = %v", body.Items[0])
-		}
-		promotion, ok := body.Items[1]["promotion"].(map[string]any)
-		if !ok || promotion["status"] != "completed" || promotion["endReason"] != "expired" {
-			t.Fatalf("completed item promotion = %v", body.Items[1]["promotion"])
-		}
-		if strings.Contains(h.stdout.String(), "reason code:") || strings.Contains(h.stdout.String(), "history --all") {
-			t.Fatalf("human text leaked into json stdout: %q", h.stdout.String())
-		}
+func TestHistoryShortPageContinuesFollowingCursor(t *testing.T) {
+	handler, cursors := newHistoryPaginationHandler(t, map[string]historyPage{
+		"":         {items: historyTerminalPage("p1", 2), next: testutil.StringPtr("cursor-2")},
+		"cursor-2": {items: historyTerminalPage("p2", 2)},
 	})
-
-	t.Run("default reports nextCursor once recent outcomes are filled", func(t *testing.T) {
-		items := make([]map[string]any, 0, 25)
-		for i := 0; i < 25; i++ {
-			denied := summaryJSON(fmt.Sprintf("AR#denied-%02d", i), "denied", "2026-12-01T10:08:00.000Z")
-			denied["reasonCode"] = "policy_denied"
-			items = append(items, denied)
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{"AR#p1-00", "AR#p1-01", "AR#p2-00", "AR#p2-01"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
 		}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Get("cursor") != "" {
-				t.Errorf("default should stop before following cursor: %q", r.RequestURI)
-			}
-			writeRequestsPage(w, items, "cursor-2")
-		})
-		h := newHarness(t, handler)
-		h.authenticate()
-		code := h.run("history", "--json", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		var body struct {
-			Items      []map[string]any `json:"items"`
-			NextCursor *string          `json:"nextCursor"`
-		}
-		if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
-			t.Fatalf("stdout = %q: %v", h.stdout.String(), err)
-		}
-		if len(body.Items) != 25 || body.Items[0]["accessRequestId"] != "AR#denied-00" {
-			t.Fatalf("items = %v", body.Items)
-		}
-		if body.NextCursor == nil || *body.NextCursor != "cursor-2" {
-			t.Fatalf("nextCursor = %v, want cursor-2", body.NextCursor)
-		}
-	})
+	}
+	if got := cursors(); len(got) != 2 || got[0] != "" || got[1] != "cursor-2" {
+		t.Fatalf("cursors requested = %v, want [\"\" cursor-2]", got)
+	}
 }
 
-func TestHistoryEmptyState(t *testing.T) {
-	t.Run("no requests at all", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeRequestsPage(w, nil, nil)
-		}))
-		h.authenticate()
-		code := h.run("history", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stdout.String(), "No request history.") {
-			t.Fatalf("stdout = %q, want clear empty state", h.stdout.String())
-		}
-		code = h.run("history", "--json", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("json exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		raw := strings.TrimSpace(h.stdout.String())
-		if !strings.Contains(raw, `"items":[]`) || !strings.Contains(raw, `"nextCursor":null`) {
-			t.Fatalf("json stdout = %q, want empty items and null cursor", raw)
-		}
+func TestHistoryFailsWhenPaginationCursorDoesNotAdvance(t *testing.T) {
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		writeRequestsPage(w, api.RequestsPage{
+			Items:      historyTerminalPage("loop", 1),
+			NextCursor: testutil.StringPtr("same-cursor"),
+		})
 	})
-
-	t.Run("only non-terminal requests", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeRequestsPage(w, []map[string]any{
-				summaryJSON("AR#pending", "pending_approval", "2026-12-01T10:00:00.000Z"),
-				activePromotion("AR#active", "GRANT#active", "2026-12-01T09:00:00.000Z", "2026-12-01T11:00:00.000Z"),
-			}, nil)
-		}))
-		h.authenticate()
-		code := h.run("history", "--endpoint", h.server.URL)
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stdout.String(), "No request history.") {
-			t.Fatalf("stdout = %q, want clear empty state when only non-terminal requests exist", h.stdout.String())
-		}
-		if strings.Contains(h.stdout.String(), "AR#pending") || strings.Contains(h.stdout.String(), "AR#active") {
-			t.Fatalf("stdout = %q, must not list non-terminal requests", h.stdout.String())
-		}
-	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "pagination cursor did not advance") {
+		t.Fatalf("stderr = %q, want cursor advance error", h.stderr.String())
+	}
 }
 
-func TestHistoryErrorsAndUsage(t *testing.T) {
-	t.Run("api failure", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeProblem(w, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
-		}))
-		h.authenticate()
-		code := h.run("history", "--endpoint", h.server.URL)
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+func TestHistoryJSONAllReturnsEveryOutcomeAndNullNextCursor(t *testing.T) {
+	denied := testutil.Summary("AR#denied", "denied", testutil.MustTime("2026-12-01T10:08:00Z"), testutil.WithReasonCode("policy_denied"))
+	completed := endedSummary(
+		"AR#completed",
+		"GRANT#completed",
+		"completed",
+		testutil.MustTime("2026-12-01T10:07:00Z"),
+		testutil.MustTime("2026-12-01T10:07:05Z"),
+		testutil.MustTime("2026-12-01T11:00:00Z"),
+		testutil.MustTime("2026-12-01T10:30:00Z"),
+		"expired",
+	)
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "" {
+			writeRequestsPage(w, api.RequestsPage{
+				Items: []api.RequestSummary{
+					denied,
+					pendingSummary("AR#pending", testutil.MustTime("2026-12-01T10:06:00Z"), nil),
+				},
+				NextCursor: testutil.StringPtr("cursor-2"),
+			})
+			return
 		}
-		if !strings.Contains(h.stderr.String(), "could not load history") || !strings.Contains(h.stderr.String(), "could not be completed") {
-			t.Fatalf("stderr = %q, want clear history failure", h.stderr.String())
+		if r.URL.Query().Get("cursor") != "cursor-2" {
+			t.Errorf("unexpected cursor %q", r.URL.Query().Get("cursor"))
 		}
-		if h.stdout.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty", h.stdout.String())
-		}
+		writeRequestsPage(w, api.RequestsPage{Items: []api.RequestSummary{completed}})
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--all", "--json", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	var body api.RequestsPage
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("stdout = %q is not valid JSON: %v", h.stdout.String(), err)
+	}
+	if body.NextCursor != nil {
+		t.Fatalf("nextCursor = %v, want null", body.NextCursor)
+	}
+	if len(body.Items) != 2 || body.Items[0].AccessRequestID != "AR#denied" || body.Items[1].AccessRequestID != "AR#completed" {
+		t.Fatalf("items = %+v", body.Items)
+	}
+	if body.Items[0].ReasonCode != "policy_denied" {
+		t.Fatalf("denied item = %+v", body.Items[0])
+	}
+	promotion := body.Items[1].Promotion
+	if promotion == nil || promotion.Status != "completed" || promotion.EndReason != "expired" {
+		t.Fatalf("completed item promotion = %+v", promotion)
+	}
+	if strings.Contains(h.stdout.String(), "reason code:") || strings.Contains(h.stdout.String(), "history --all") {
+		t.Fatalf("human text leaked into json stdout: %q", h.stdout.String())
+	}
+}
 
-	t.Run("not logged in", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called without credentials")
-		}))
-		code := h.run("history")
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+func TestHistoryJSONDefaultReportsNextCursor(t *testing.T) {
+	items := historyTerminalPage("denied", 25)
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") != "" {
+			t.Errorf("default should stop before following cursor: %q", r.RequestURI)
 		}
-		if !strings.Contains(h.stderr.String(), "not logged in") {
-			t.Fatalf("stderr = %q, want not logged in error", h.stderr.String())
-		}
+		writeRequestsPage(w, api.RequestsPage{
+			Items:      items,
+			NextCursor: testutil.StringPtr("cursor-2"),
+		})
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--json", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	var body api.RequestsPage
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("stdout = %q: %v", h.stdout.String(), err)
+	}
+	if len(body.Items) != 25 || body.Items[0].AccessRequestID != "AR#denied-00" {
+		t.Fatalf("items = %+v", body.Items)
+	}
+	if body.NextCursor == nil || *body.NextCursor != "cursor-2" {
+		t.Fatalf("nextCursor = %v, want cursor-2", body.NextCursor)
+	}
+}
 
-	t.Run("positional argument", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("history", "extra")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "does not accept positional arguments") {
-			t.Fatalf("stderr = %q, want usage error", h.stderr.String())
-		}
+func TestHistoryEmptyStateIsClear(t *testing.T) {
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		writeRequestsPage(w, api.RequestsPage{})
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "No request history.") {
+		t.Fatalf("stdout = %q, want clear empty state", h.stdout.String())
+	}
+}
 
-	t.Run("unknown flag", func(t *testing.T) {
-		h := newHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			t.Error("server must not be called on usage error")
-		}))
-		code := h.run("history", "--bogus")
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
-		}
-		if !strings.Contains(h.stderr.String(), "flag provided but not defined") {
-			t.Fatalf("stderr = %q, want unknown flag error", h.stderr.String())
-		}
+func TestHistoryJSONEmptyState(t *testing.T) {
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		writeRequestsPage(w, api.RequestsPage{})
 	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--json", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	var body api.RequestsPage
+	if err := json.Unmarshal(h.stdout.Bytes(), &body); err != nil {
+		t.Fatalf("stdout = %q: %v", h.stdout.String(), err)
+	}
+	if body.Items == nil || len(body.Items) != 0 {
+		t.Fatalf("items = %#v, want empty array", body.Items)
+	}
+	if body.NextCursor != nil {
+		t.Fatalf("nextCursor = %v, want null", body.NextCursor)
+	}
+}
+
+func TestHistoryExcludesNonTerminalRequests(t *testing.T) {
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		writeRequestsPage(w, api.RequestsPage{
+			Items: []api.RequestSummary{
+				pendingSummary("AR#pending", testutil.MustTime("2026-12-01T10:00:00Z"), nil),
+				activeSummary("AR#active", "GRANT#active", testutil.MustTime("2026-12-01T09:00:00Z"), testutil.MustTime("2026-12-01T11:00:00Z")),
+			},
+		})
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "No request history.") {
+		t.Fatalf("stdout = %q, want clear empty state when only non-terminal requests exist", h.stdout.String())
+	}
+	if strings.Contains(h.stdout.String(), "AR#pending") || strings.Contains(h.stdout.String(), "AR#active") {
+		t.Fatalf("stdout = %q, must not list non-terminal requests", h.stdout.String())
+	}
+}
+
+func TestHistoryAPIErrorIsClear(t *testing.T) {
+	handler := getRequestsHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		writeProblem(w, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "could not load history") || !strings.Contains(h.stderr.String(), "could not be completed") {
+		t.Fatalf("stderr = %q, want clear history failure", h.stderr.String())
+	}
+	if h.stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty", h.stdout.String())
+	}
+}
+
+func TestHistoryNotLoggedIn(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("history")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "not logged in") {
+		t.Fatalf("stderr = %q, want not logged in error", h.stderr.String())
+	}
+}
+
+func TestHistoryRejectsPositionalArguments(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("history", "extra")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "does not accept positional arguments") {
+		t.Fatalf("stderr = %q, want usage error", h.stderr.String())
+	}
+}
+
+func TestHistoryRejectsUnknownFlag(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	code := h.run("history", "--bogus")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "flag provided but not defined") {
+		t.Fatalf("stderr = %q, want unknown flag error", h.stderr.String())
+	}
 }

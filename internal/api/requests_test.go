@@ -9,42 +9,44 @@ import (
 	"testing"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/testutil"
 )
 
-func requestSummaryResponse(id string) map[string]any {
-	return map[string]any{
-		"accessRequestId":   id,
-		"requesterEmail":    "ada@example.com",
-		"promotedEmail":     "ada@example.com",
-		"accountId":         "267047063437",
-		"accountName":       "the_wilmotts",
-		"permissionSetArn":  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
-		"permissionSetName": "JitGuard-Admin",
-		"requestedAt":       "2026-12-01T10:00:00.000Z",
-		"durationSeconds":   7200,
-		"reason":            "incident response",
-		"state":             "approved",
-		"outcome":           "approved",
-		"displayState":      "granted",
-		"promotion": map[string]any{
-			"promotionId":     "GRANT#evt-1",
-			"status":          "active",
-			"startedAt":       "2026-12-01T10:00:05.000Z",
-			"expiresAt":       "2026-12-01T12:00:05.000Z",
-			"demotionPending": false,
-		},
+func responseHeaders() map[string]string {
+	return map[string]string{
+		api.HeaderLatestVersion:  "0.1.0",
+		api.HeaderMinimumVersion: "0.1.0",
 	}
 }
 
-func requestDetailResponse(id string) map[string]any {
-	detail := requestSummaryResponse(id)
-	detail["requesterDisplayName"] = "Ada Lovelace"
-	detail["ruleId"] = "rule-1"
-	detail["approvalId"] = "approval-1"
-	detail["promotionId"] = "GRANT#evt-1"
-	detail["updatedAt"] = "2026-12-01T10:00:05.000Z"
-	detail["resolvedAt"] = "2026-12-01T10:00:01.000Z"
-	return detail
+func requestSummary(id string) api.RequestSummary {
+	promotion := testutil.Promotion(
+		"GRANT#evt-1",
+		"active",
+		testutil.MustTime("2026-12-01T10:00:05Z"),
+		testutil.WithPromotionExpiresAt(testutil.MustTime("2026-12-01T12:00:05Z")),
+		testutil.WithPromotionDemotionPending(false),
+	)
+	return testutil.Summary(
+		id,
+		"granted",
+		testutil.MustTime("2026-12-01T10:00:00Z"),
+		testutil.WithDurationSeconds(7200),
+		testutil.WithReason("incident response"),
+		testutil.WithPromotion(promotion),
+	)
+}
+
+func requestDetail(id string) api.RequestDetail {
+	return testutil.DetailFrom(
+		requestSummary(id),
+		testutil.WithRequesterDisplayName("Ada Lovelace"),
+		testutil.WithRuleID("rule-1"),
+		testutil.WithApprovalID("approval-1"),
+		testutil.WithPromotionID("GRANT#evt-1"),
+		testutil.WithUpdatedAt(testutil.MustTime("2026-12-01T10:00:05Z")),
+		testutil.WithResolvedAt(testutil.MustTime("2026-12-01T10:00:01Z")),
+	)
 }
 
 func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
@@ -58,13 +60,10 @@ func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
 		for key, values := range r.URL.Query() {
 			gotQuery[key] = strings.Join(values, ",")
 		}
-		writeJSON(t, w, http.StatusOK, map[string]any{
-			"items":      []any{requestSummaryResponse("AR#evt-1")},
-			"nextCursor": "cursor-next",
-		}, map[string]string{
-			"X-JitGuard-CLI-Latest-Version":  "0.1.0",
-			"X-JitGuard-CLI-Minimum-Version": "0.1.0",
-		})
+		writeJSON(t, w, http.StatusOK, api.RequestsPage{
+			Items:      []api.RequestSummary{requestSummary("AR#evt-1")},
+			NextCursor: testutil.StringPtr("cursor-next"),
+		}, responseHeaders())
 	}))
 	defer server.Close()
 
@@ -105,20 +104,23 @@ func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
 	if item.AccessRequestID != "AR#evt-1" || item.DisplayState != "granted" || item.State != "approved" || item.Outcome != "approved" {
 		t.Fatalf("item = %+v", item)
 	}
-	if item.AccountID != "267047063437" || item.AccountName != "the_wilmotts" || item.PermissionSetName != "JitGuard-Admin" || item.PermissionSetARN != "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin" {
+	if item.AccountID != testutil.AccountID || item.AccountName != testutil.AccountName || item.PermissionSetName != testutil.PermissionSetName || item.PermissionSetARN != testutil.PermissionSetARN {
 		t.Fatalf("item display fields = %+v", item)
 	}
 	if item.DurationSeconds != 7200 || item.Reason != "incident response" {
 		t.Fatalf("item request fields = %+v", item)
 	}
-	if item.RequestedAt.Year() != 2026 || item.RequestedAt.Month() != 12 || item.RequestedAt.Day() != 1 || item.RequestedAt.Hour() != 10 {
+	if !item.RequestedAt.Equal(testutil.MustTime("2026-12-01T10:00:00Z")) {
 		t.Fatalf("item.RequestedAt = %v", item.RequestedAt)
 	}
 	if item.Promotion == nil || item.Promotion.PromotionID != "GRANT#evt-1" || item.Promotion.Status != "active" {
 		t.Fatalf("item.Promotion = %+v", item.Promotion)
 	}
-	if item.Promotion.ExpiresAt == nil || item.Promotion.ExpiresAt.Hour() != 12 {
+	if item.Promotion.ExpiresAt == nil || !item.Promotion.ExpiresAt.Equal(testutil.MustTime("2026-12-01T12:00:05Z")) {
 		t.Fatalf("item.Promotion.ExpiresAt = %v", item.Promotion.ExpiresAt)
+	}
+	if item.Promotion.DemotionPending == nil || *item.Promotion.DemotionPending {
+		t.Fatalf("item.Promotion.DemotionPending = %v, want false", item.Promotion.DemotionPending)
 	}
 	if page.NextCursor == nil || *page.NextCursor != "cursor-next" {
 		t.Fatalf("page.NextCursor = %v, want cursor-next", page.NextCursor)
@@ -129,7 +131,7 @@ func TestListRequestsOmitsEmptyQueryAndHandlesNullCursor(t *testing.T) {
 	var rawQuery string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawQuery = r.URL.RawQuery
-		writeJSON(t, w, http.StatusOK, map[string]any{"items": []any{}, "nextCursor": nil}, nil)
+		writeJSON(t, w, http.StatusOK, api.RequestsPage{Items: []api.RequestSummary{}, NextCursor: nil}, nil)
 	}))
 	defer server.Close()
 
@@ -147,6 +149,33 @@ func TestListRequestsOmitsEmptyQueryAndHandlesNullCursor(t *testing.T) {
 	}
 	if len(page.Items) != 0 || page.NextCursor != nil {
 		t.Fatalf("page = %+v, want empty page with nil cursor", page)
+	}
+}
+
+func TestListRequestsDecodesApprovalExpiresAt(t *testing.T) {
+	approvalExpiry := testutil.MustTime("2026-12-01T18:00:00Z")
+	pending := testutil.Summary(
+		"AR#pending",
+		"pending_approval",
+		testutil.MustTime("2026-12-01T10:00:00Z"),
+		testutil.WithApprovalExpiresAt(approvalExpiry),
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, api.RequestsPage{Items: []api.RequestSummary{pending}}, nil)
+	}))
+	defer server.Close()
+
+	client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	client.SetTokenSource(stubTokenSource{access: "access-token"})
+	page, err := client.ListRequests(t.Context(), api.ListRequestsOptions{Status: "pending_approval"})
+	if err != nil {
+		t.Fatalf("ListRequests() error = %v", err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ApprovalExpiresAt == nil || !page.Items[0].ApprovalExpiresAt.Equal(approvalExpiry) {
+		t.Fatalf("page.Items = %+v, want approvalExpiresAt %v", page.Items, approvalExpiry)
 	}
 }
 
@@ -172,7 +201,7 @@ func TestGetRequestEscapesIDAndSendsWaitSeconds(t *testing.T) {
 				if _, present := r.URL.Query()["waitSeconds"]; present != tt.wantQuery {
 					t.Errorf("waitSeconds query present = %v, want %v (URI %q)", present, tt.wantQuery, r.RequestURI)
 				}
-				writeJSON(t, w, http.StatusOK, requestDetailResponse("AR#evt#1"), nil)
+				writeJSON(t, w, http.StatusOK, requestDetail("AR#evt#1"), nil)
 			}))
 			defer server.Close()
 
@@ -206,7 +235,40 @@ func TestGetRequestEscapesIDAndSendsWaitSeconds(t *testing.T) {
 			if detail.Promotion == nil || detail.Promotion.PromotionID != "GRANT#evt-1" || detail.Promotion.Status != "active" {
 				t.Fatalf("detail.Promotion = %+v", detail.Promotion)
 			}
+			if !detail.UpdatedAt.Equal(testutil.MustTime("2026-12-01T10:00:05Z")) {
+				t.Fatalf("detail.UpdatedAt = %v", detail.UpdatedAt)
+			}
+			if detail.ResolvedAt == nil || !detail.ResolvedAt.Equal(testutil.MustTime("2026-12-01T10:00:01Z")) {
+				t.Fatalf("detail.ResolvedAt = %v", detail.ResolvedAt)
+			}
 		})
+	}
+}
+
+func TestGetRequestDecodesApprovalExpiresAt(t *testing.T) {
+	approvalExpiry := testutil.MustTime("2026-12-01T18:00:00Z")
+	detail := testutil.DetailFrom(testutil.Summary(
+		"AR#pending",
+		"pending_approval",
+		testutil.MustTime("2026-12-01T10:00:00Z"),
+		testutil.WithApprovalExpiresAt(approvalExpiry),
+	), testutil.WithApprovalID("approval-1"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, detail, nil)
+	}))
+	defer server.Close()
+
+	client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	client.SetTokenSource(stubTokenSource{access: "access-token"})
+	got, err := client.GetRequest(t.Context(), "AR#pending", 0)
+	if err != nil {
+		t.Fatalf("GetRequest() error = %v", err)
+	}
+	if got.ApprovalExpiresAt == nil || !got.ApprovalExpiresAt.Equal(approvalExpiry) {
+		t.Fatalf("ApprovalExpiresAt = %v, want %v", got.ApprovalExpiresAt, approvalExpiry)
 	}
 }
 
@@ -215,12 +277,12 @@ func TestGetRequestSurfacesNotFoundAndInvalidResponse(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"title":     "Not Found",
-				"status":    404,
-				"detail":    "Access request not found.",
-				"error":     "not_found",
-				"requestId": "req-404",
+			_ = json.NewEncoder(w).Encode(api.Problem{
+				Title:     "Not Found",
+				Status:    http.StatusNotFound,
+				Detail:    "Access request not found.",
+				Error:     "not_found",
+				RequestID: "req-404",
 			})
 		}))
 		defer server.Close()
@@ -241,7 +303,7 @@ func TestGetRequestSurfacesNotFoundAndInvalidResponse(t *testing.T) {
 
 	t.Run("missing accessRequestId", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeJSON(t, w, http.StatusOK, map[string]any{"displayState": "checking"}, nil)
+			writeJSON(t, w, http.StatusOK, api.RequestDetail{RequestSummary: api.RequestSummary{DisplayState: "checking"}}, nil)
 		}))
 		defer server.Close()
 		client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})

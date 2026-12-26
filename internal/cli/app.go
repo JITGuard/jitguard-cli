@@ -260,8 +260,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	return exitcode.OK
 }
 
-// parseCommandArgs allows flags anywhere after the command name, moving
-// positionals after a "--" terminator so the standard flag package can parse it.
+// parseCommandArgs moves interspersed flags before positionals for flag parsing.
 func parseCommandArgs(fs *flag.FlagSet, args []string) []string {
 	flags := make([]string, 0, len(args))
 	positionals := make([]string, 0, len(args))
@@ -273,8 +272,8 @@ func parseCommandArgs(fs *flag.FlagSet, args []string) []string {
 		}
 		if len(arg) > 1 && arg[0] == '-' {
 			flags = append(flags, arg)
-			name := strings.TrimLeft(arg, "-")
-			if strings.IndexByte(name, '=') >= 0 {
+			name, hasValue := flagName(arg)
+			if hasValue || name == "" {
 				continue
 			}
 			definition := fs.Lookup(name)
@@ -295,6 +294,12 @@ func parseCommandArgs(fs *flag.FlagSet, args []string) []string {
 	reordered := append(flags, "--")
 	reordered = append(reordered, positionals...)
 	return reordered
+}
+
+func flagName(arg string) (string, bool) {
+	trimmed := strings.TrimPrefix(arg[1:], "-")
+	name, _, hasValue := strings.Cut(trimmed, "=")
+	return name, hasValue
 }
 
 func (a *App) handleRootError(err error) int {

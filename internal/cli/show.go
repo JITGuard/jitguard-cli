@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
+	"github.com/JITGuard/jitguard-cli/internal/requeststate"
 )
 
 func showCommand() *Command {
@@ -13,8 +14,8 @@ func showCommand() *Command {
 		Summary: "Show one Access request across its lifecycle",
 		Usage:   "jitguard show <accessRequestId> [--endpoint URL] [--json]",
 		Description: "Shows one of your Access requests by id: its state (checking,\n" +
-			"pending approval, approved, granted or ended), Promotion status, expiry\n" +
-			"and reason code when terminal.",
+			"pending approval, approved, granted or ended), approval expiry while\n" +
+			"pending, Promotion status, expiry and reason code when terminal.",
 		Run: runShow,
 	}
 }
@@ -52,7 +53,7 @@ func singleRequestID(commandName string, args []string) (string, error) {
 
 func renderRequestDetail(out *Output, detail *api.RequestDetail) {
 	out.Human("Access request %s\n", detail.AccessRequestID)
-	out.Human("  State: %s\n", requestStateLabel(detail))
+	out.Human("  State: %s\n", requeststate.RequestStateLabel(detail))
 	out.Human("  Account: %s\n", accountLabel(detail.AccountName, detail.AccountID))
 	out.Human("  Permission set: %s\n", permissionSetLabel(detail.PermissionSetName, detail.PermissionSetARN))
 	if detail.RequesterDisplayName != "" {
@@ -65,8 +66,8 @@ func renderRequestDetail(out *Output, detail *api.RequestDetail) {
 	}
 	out.Human("  Requested: %s\n", formatTimestamp(detail.RequestedAt))
 	out.Human("  Duration: %s\n", formatDurationSeconds(detail.DurationSeconds))
-	if detail.Promotion == nil && inFlightDisplayState(detail.DisplayState) {
-		out.Human("  Expires: %s\n", formatTimestamp(requestedExpiry(detail.RequestSummary)))
+	if field, ok := pendingApprovalExpiryField(detail); ok {
+		out.Human("  %s: %s\n", field.Label, field.Value)
 	}
 	if detail.Reason != "" {
 		out.Human("  Reason: %s\n", detail.Reason)
@@ -102,61 +103,10 @@ func renderPromotionDetail(out *Output, promotion *api.RequestPromotion) {
 	out.Human("  Promotion: %s\n", promotion.PromotionID)
 	out.Human("    Status: %s\n", promotion.Status)
 	out.Human("    Started: %s\n", formatTimestamp(promotion.StartedAt))
-	if promotion.ExpiresAt != nil {
-		out.Human("    Expires: %s\n", formatTimestamp(*promotion.ExpiresAt))
-	}
-	if promotion.EndedAt != nil {
-		out.Human("    Ended: %s\n", formatTimestamp(*promotion.EndedAt))
-	}
-	if promotion.EndReason != "" {
-		out.Human("    Reason code: %s\n", promotion.EndReason)
+	for _, field := range promotionLifecycleFields(promotion) {
+		out.Human("    %s: %s\n", field.Label, field.Value)
 	}
 	if promotion.DemotionPending != nil {
 		out.Human("    Demotion pending: %t\n", *promotion.DemotionPending)
 	}
-}
-
-func requestStateLabel(detail *api.RequestDetail) string {
-	switch detail.DisplayState {
-	case "checking":
-		return "checking — waiting for evaluation"
-	case pendingApprovalDisplayState:
-		return "pending approval — waiting on approval"
-	case "approved":
-		return "approved — awaiting grant"
-	case "granted":
-		if detail.Promotion == nil {
-			return "granted"
-		}
-		switch detail.Promotion.Status {
-		case "active":
-			return "granted — Promotion active"
-		case "completed":
-			return "ended — Promotion completed"
-		case "cancelled":
-			return "ended — Promotion cancelled"
-		default:
-			return "granted — Promotion " + detail.Promotion.Status
-		}
-	case "":
-		return detail.State
-	default:
-		return detail.DisplayState
-	}
-}
-
-func inFlightDisplayState(state string) bool {
-	switch state {
-	case "checking", pendingApprovalDisplayState, "approved":
-		return true
-	default:
-		return false
-	}
-}
-
-func formatDurationSeconds(seconds int) string {
-	if seconds <= 0 {
-		return formatDuration(0)
-	}
-	return formatDuration(durationFromSeconds(seconds))
 }
