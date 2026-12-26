@@ -97,6 +97,42 @@ identical body bytes, honouring `Retry-After` when present. Engine refusals
 non-zero exit code. `--json` writes one machine-readable JSON object to stdout
 for each command (approvals use an `approvals` array with the pending requests).
 
+## Sign out and manage devices
+
+List your own enrolled CLI sessions and revoke a device you no longer use:
+
+```sh
+jitguard devices
+jitguard devices --json
+jitguard devices revoke <session-id>
+```
+
+`jitguard devices` shows each session's device label, platform, CLI version,
+created and last-used times, status and whether it is the current session.
+`--json` returns the same fields as `{"sessions": [...]}` with the API field
+names. `jitguard devices revoke <session-id>` revokes one of your own sessions;
+revoking the current session also clears the credentials stored on this device.
+Unknown or unauthorised session ids fail clearly with a non-zero exit code.
+
+Sign out of the current session and clear local credentials:
+
+```sh
+jitguard logout
+```
+
+`jitguard logout` revokes the current CLI session on the server and clears local
+credentials. It is graceful when no session is stored or the stored session is
+already expired or revoked. If the server is unreachable or errors, local
+credentials are still cleared and the CLI warns on stderr that server-side
+revocation could not be confirmed, telling you to revoke the device from Slack
+(`/jit devices`) or the JITGuard console.
+
+Authenticated commands (`devices`, `devices revoke`) print a clear re-login
+instruction and exit non-zero when there is no stored session, or when the
+stored session has expired or been revoked and cannot be refreshed. Access
+tokens are refreshed automatically on an authentication rejection (HTTP 401 or
+403) and the request is retried once.
+
 ## Compatibility
 
 Every request sends `User-Agent: jitguard-cli/<version>` and
@@ -108,8 +144,10 @@ instruction and exits with code `4`.
 
 ## Scripting
 
-`--json` writes machine-readable JSON to stdout (newline-delimited events for
-`login`), keeping warnings and errors on stderr so stdout stays clean.
+`--json` writes machine-readable JSON to stdout, keeping warnings and errors on
+stderr so stdout stays clean. `login` and `logout` emit newline-delimited
+events (`logged_in`, `logged_out`), `devices` writes `{"sessions": [...]}` and
+`devices revoke` emits a `session_revoked` event.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -120,9 +158,9 @@ instruction and exits with code `4`.
 | `4` | Upgrade required (server returned HTTP 426) |
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
-Commands currently available: `login`, `extend`, `end`, `approvals`,
-`approve`, `deny`, `version` and `help`. Request, status, history and
-device-management commands ship in follow-up tickets on the same shared
+Commands currently available: `login`, `logout`, `devices`, `extend`,
+`end`, `approvals`, `approve`, `deny`, `version` and `help`. Request, status,
+history and remaining commands ship in follow-up tickets on the same shared
 client, endpoint, output, exit-code and credential-store plumbing.
 
 ## Releasing

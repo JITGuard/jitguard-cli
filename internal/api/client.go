@@ -64,7 +64,7 @@ const (
 	ErrorCodeApprovalNotPending    ErrorCode = "approval_not_pending"
 )
 
-// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401.
+// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401 or 403.
 type TokenSource interface {
 	AccessToken(ctx context.Context) (string, error)
 	Refresh(ctx context.Context) error
@@ -162,7 +162,7 @@ func (c *Client) SetTokenSource(source TokenSource) {
 	c.tokens = source
 }
 
-// Do sends an authenticated request, refreshes once on 401, and decodes JSON into out.
+// Do sends an authenticated request, refreshes once on 401 or 403, and decodes JSON into out.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
 	if c.tokens == nil {
 		return ErrNotLoggedIn
@@ -356,7 +356,11 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 		}
 	}
 
-	if response.StatusCode == http.StatusUnauthorized && opts.authenticated && !opts.retried && c.tokens != nil {
+	authRejected := response.StatusCode == http.StatusUnauthorized
+	if response.StatusCode == http.StatusForbidden {
+		authRejected = !isDomainForbiddenErrorCode(parseProblem(responseBody).Error)
+	}
+	if authRejected && opts.authenticated && !opts.retried && c.tokens != nil {
 		if err := c.tokens.Refresh(ctx); err != nil {
 			return sessionEndingError(err)
 		}
@@ -365,11 +369,15 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	}
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &APIError{
+		apiErr := &APIError{
 			StatusCode: response.StatusCode,
 			Problem:    parseProblem(responseBody),
 			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After")),
 		}
+		if response.StatusCode == http.StatusUnauthorized && opts.authenticated {
+			return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
+		}
+		return apiErr
 	}
 
 	if out != nil {
@@ -383,9 +391,18 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-func isSessionEndingErrorCode(code ErrorCode) bool {
+func isSessionEndingRefreshCode(code ErrorCode) bool {
 	switch code {
-	case ErrorCodeInvalidGrant, ErrorCodeInvalidRequest, ErrorCodeAccessDenied:
+	case ErrorCodeInvalidGrant, ErrorCodeExpiredToken, ErrorCodeAccessDenied:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDomainForbiddenErrorCode(code ErrorCode) bool {
+	switch code {
+	case ErrorCodeNotOwner, ErrorCodeNotApprover:
 		return true
 	default:
 		return false
@@ -397,7 +414,7 @@ func sessionEndingError(err error) error {
 		return err
 	}
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && isSessionEndingRefreshCode(apiErr.ErrorCode()) {
 		return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
 	}
 	return err

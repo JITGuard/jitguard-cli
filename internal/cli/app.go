@@ -121,6 +121,8 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(logoutCommand())
+	app.register(devicesCommand())
 	app.register(extendCommand())
 	app.register(endCommand())
 	app.register(approvalsCommand())
@@ -190,7 +192,7 @@ func (inv *Invocation) NewClient() (*api.Client, error) {
 	return client, nil
 }
 
-// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401.
+// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401 or 403.
 func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, error) {
 	client, err := inv.NewClient()
 	if err != nil {
@@ -251,7 +253,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.Flags != nil {
 		command.Flags(cmdFlags)
 	}
-	positionals, err := parseInterspersed(cmdFlags, rest[1:])
+	positionals, err := parseCommandFlags(cmdFlags, rest[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
@@ -274,29 +276,30 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	return exitcode.OK
 }
 
-// parseInterspersed parses flags that appear before or after positional arguments.
-func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
-	var trailing []string
+// parseCommandFlags parses command flags even when they follow positional arguments.
+func parseCommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	for i, arg := range args {
 		if arg == "--" {
-			trailing = args[i+1:]
-			args = args[:i]
-			break
+			positionals, err := parseCommandFlags(fs, args[:i])
+			if err != nil {
+				return nil, err
+			}
+			return append(positionals, args[i+1:]...), nil
 		}
 	}
-	positionals := make([]string, 0, len(args))
-	for len(args) > 0 {
-		if err := fs.Parse(args); err != nil {
+	var positionals []string
+	remaining := args
+	for len(remaining) > 0 {
+		if err := fs.Parse(remaining); err != nil {
 			return nil, err
 		}
-		rest := fs.Args()
-		if len(rest) == 0 {
+		parsed := fs.Args()
+		if len(parsed) == 0 {
 			break
 		}
-		positionals = append(positionals, rest[0])
-		args = rest[1:]
+		positionals = append(positionals, parsed[0])
+		remaining = parsed[1:]
 	}
-	positionals = append(positionals, trailing...)
 	return positionals, nil
 }
 
