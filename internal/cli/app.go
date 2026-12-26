@@ -36,12 +36,14 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
-	// Stdin supplies interactive answers when no Promotion id is given.
+	// Stdin supplies interactive input for prompts and the request wizard.
 	Stdin io.Reader
 	// IsTTY reports whether interactive prompting is possible.
 	IsTTY func(io.Reader) bool
 	// NewIdempotencyKey mints one fresh key per logical mutating action.
 	NewIdempotencyKey func() (string, error)
+	// RunWizard overrides the interactive request wizard (tests).
+	RunWizard WizardRunFunc
 }
 
 func (d Deps) withDefaults() Deps {
@@ -83,6 +85,9 @@ func (d Deps) withDefaults() Deps {
 	if d.NewIdempotencyKey == nil {
 		d.NewIdempotencyKey = generateIdempotencyKey
 	}
+	if d.RunWizard == nil {
+		d.RunWizard = defaultWizardRunner(d)
+	}
 	return d
 }
 
@@ -121,6 +126,7 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(requestCommand())
 	app.register(logoutCommand())
 	app.register(devicesCommand())
 	app.register(extendCommand())
@@ -153,10 +159,12 @@ func (g *GlobalOptions) register(fs *flag.FlagSet) {
 
 // Invocation is the parsed command context handed to a command's Run.
 type Invocation struct {
-	App    *App
-	Output *Output
-	Global *GlobalOptions
-	Args   []string
+	App       *App
+	Output    *Output
+	Global    *GlobalOptions
+	Args      []string
+	Reason    string
+	ReasonSet bool
 }
 
 // UsageError marks invalid invocation or configuration and exits with code 2.
@@ -212,48 +220,79 @@ func (a *App) OpenStore(out *Output) (credstore.Store, error) {
 	})
 }
 
+func (a *App) stdoutIsTTY() bool {
+	reader, ok := a.deps.Stdout.(io.Reader)
+	if !ok {
+		return false
+	}
+	return a.deps.IsTTY(reader)
+}
+
 // Run parses args and executes the selected command, returning an exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
-	var globals GlobalOptions
-	var versionFlag bool
+	index, token, hasPositional := findFirstPositional(args)
+	if hasPositional {
+		if command, ok := a.commands[token]; ok {
+			commandArgs := make([]string, 0, len(args)-1)
+			commandArgs = append(commandArgs, args[:index]...)
+			commandArgs = append(commandArgs, args[index+1:]...)
+			return a.runCommand(ctx, command, commandArgs)
+		}
+		if reservedCommandNames[token] {
+			fmt.Fprintf(a.deps.Stderr, "Error: unknown command %q\n\n", token)
+			a.printRootUsage(a.deps.Stderr)
+			return exitcode.Usage
+		}
+		return a.runCommand(ctx, a.commands["request"], args)
+	}
 
-	root := flag.NewFlagSet("jitguard", flag.ContinueOnError)
-	root.SetOutput(io.Discard)
-	globals.register(root)
-	root.BoolVar(&versionFlag, "version", false, "print the CLI version")
-
-	if err := root.Parse(args); err != nil {
+	globals, versionFlag, reason, reasonSet, err := a.parseRootFlags(args)
+	if err != nil {
 		return a.handleRootError(err)
 	}
 	if versionFlag {
 		out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
 		return a.runVersion(out)
 	}
-	rest := root.Args()
-	if len(rest) == 0 {
-		if globals.Help {
-			a.printRootUsage(a.deps.Stdout)
-			return exitcode.OK
-		}
-		a.printRootUsage(a.deps.Stderr)
-		return exitcode.Usage
+	if globals.Help {
+		a.printRootUsage(a.deps.Stdout)
+		return exitcode.OK
 	}
+	if a.stdoutIsTTY() && !globals.JSON {
+		return a.executeCommand(ctx, a.commands["request"], parsedInvocation{
+			globals:   globals,
+			reason:    reason,
+			reasonSet: reasonSet,
+		})
+	}
+	a.printRootUsage(a.deps.Stderr)
+	return exitcode.Usage
+}
 
-	name := rest[0]
-	command, ok := a.commands[name]
-	if !ok {
-		fmt.Fprintf(a.deps.Stderr, "Error: unknown command %q\n\n", name)
-		a.printRootUsage(a.deps.Stderr)
-		return exitcode.Usage
-	}
+type parsedInvocation struct {
+	globals   GlobalOptions
+	args      []string
+	reason    string
+	reasonSet bool
+}
 
-	cmdFlags := flag.NewFlagSet("jitguard "+command.Name, flag.ContinueOnError)
-	cmdFlags.SetOutput(io.Discard)
-	globals.register(cmdFlags)
-	if command.Flags != nil {
-		command.Flags(cmdFlags)
+func (a *App) parseRootFlags(args []string) (GlobalOptions, bool, string, bool, error) {
+	var globals GlobalOptions
+	var versionFlag bool
+	fs := flag.NewFlagSet("jitguard", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	globals.register(fs)
+	registerRequestFlags(fs)
+	fs.BoolVar(&versionFlag, "version", false, "print the CLI version")
+	if _, err := parseInterspersed(fs, args); err != nil {
+		return globals, false, "", false, err
 	}
-	positionals, err := parseCommandFlags(cmdFlags, rest[1:])
+	reason, reasonSet := flagStringValue(fs, "reason")
+	return globals, versionFlag, reason, reasonSet, nil
+}
+
+func (a *App) runCommand(ctx context.Context, command *Command, args []string) int {
+	parsed, err := parseCommandFlags(command, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
@@ -263,44 +302,147 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.printCommandUsage(a.deps.Stderr, command)
 		return exitcode.Usage
 	}
-	if globals.Help {
+	return a.executeCommand(ctx, command, parsed)
+}
+
+func parseCommandFlags(command *Command, args []string) (parsedInvocation, error) {
+	var parsed parsedInvocation
+	fs := flag.NewFlagSet("jitguard "+command.Name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	parsed.globals.register(fs)
+	if command.Flags != nil {
+		command.Flags(fs)
+	}
+	positionals, err := parseInterspersed(fs, args)
+	if err != nil {
+		return parsed, err
+	}
+	parsed.args = positionals
+	parsed.reason, parsed.reasonSet = flagStringValue(fs, "reason")
+	return parsed, nil
+}
+
+func (a *App) executeCommand(ctx context.Context, command *Command, parsed parsedInvocation) int {
+	if parsed.globals.Help {
 		a.printCommandUsage(a.deps.Stdout, command)
 		return exitcode.OK
 	}
-
-	out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
-	inv := &Invocation{App: a, Output: out, Global: &globals, Args: positionals}
+	out := NewOutput(a.deps.Stdout, a.deps.Stderr, parsed.globals.JSON)
+	inv := &Invocation{
+		App:       a,
+		Output:    out,
+		Global:    &parsed.globals,
+		Args:      parsed.args,
+		Reason:    parsed.reason,
+		ReasonSet: parsed.reasonSet,
+	}
 	if err := command.Run(ctx, inv); err != nil {
 		return a.handleCommandError(out, command, err)
 	}
 	return exitcode.OK
 }
 
-// parseCommandFlags parses command flags even when they follow positional arguments.
-func parseCommandFlags(fs *flag.FlagSet, args []string) ([]string, error) {
-	for i, arg := range args {
+func flagStringValue(fs *flag.FlagSet, name string) (string, bool) {
+	f := fs.Lookup(name)
+	if f == nil {
+		return "", false
+	}
+	set := false
+	fs.Visit(func(visited *flag.Flag) {
+		if visited.Name == name {
+			set = true
+		}
+	})
+	return f.Value.String(), set
+}
+
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	positionals := make([]string, 0, len(args))
+	for len(args) > 0 {
+		arg := args[0]
 		if arg == "--" {
-			positionals, err := parseCommandFlags(fs, args[:i])
-			if err != nil {
+			return append(positionals, args[1:]...), nil
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") || looksLikeNegativeNumber(arg) {
+			positionals = append(positionals, arg)
+			args = args[1:]
+			continue
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		hasValue := false
+		if cut := strings.IndexByte(name, '='); cut >= 0 {
+			name = name[:cut]
+			hasValue = true
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			if err := fs.Parse(args[:1]); err != nil {
 				return nil, err
 			}
-			return append(positionals, args[i+1:]...), nil
+			return nil, fmt.Errorf("flag provided but not defined: -%s", name)
 		}
-	}
-	var positionals []string
-	remaining := args
-	for len(remaining) > 0 {
-		if err := fs.Parse(remaining); err != nil {
+		consume := 1
+		boolFlag, isBool := f.Value.(interface{ IsBoolFlag() bool })
+		if !hasValue && !(isBool && boolFlag.IsBoolFlag()) && len(args) > 1 {
+			consume = 2
+		}
+		if err := fs.Parse(args[:consume]); err != nil {
 			return nil, err
 		}
-		parsed := fs.Args()
-		if len(parsed) == 0 {
-			break
-		}
-		positionals = append(positionals, parsed[0])
-		remaining = parsed[1:]
+		args = args[consume:]
 	}
 	return positionals, nil
+}
+
+func findFirstPositional(args []string) (int, string, bool) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) {
+				return i + 1, args[i+1], true
+			}
+			return 0, "", false
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") || looksLikeNegativeNumber(arg) {
+			return i, arg, true
+		}
+		name := strings.TrimPrefix(arg, "-")
+		name = strings.TrimPrefix(name, "-")
+		hasValue := false
+		if cut := strings.IndexByte(name, '='); cut >= 0 {
+			name = name[:cut]
+			hasValue = true
+		}
+		if hasValue || rootBoolFlag(name) {
+			continue
+		}
+		if rootValueFlag(name) && i+1 < len(args) {
+			i++
+		}
+	}
+	return 0, "", false
+}
+
+func rootValueFlag(name string) bool {
+	return name == "endpoint" || name == "reason"
+}
+
+func rootBoolFlag(name string) bool {
+	switch name {
+	case "json", "help", "h", "version":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeNegativeNumber(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	c := arg[1]
+	return (c >= '0' && c <= '9') || (c == '.' && len(arg) > 2 && arg[2] >= '0' && arg[2] <= '9')
 }
 
 func (a *App) handleRootError(err error) int {
@@ -314,6 +456,10 @@ func (a *App) handleRootError(err error) int {
 }
 
 func (a *App) handleCommandError(out *Output, command *Command, err error) int {
+	var statusErr *exitStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.code
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		out.Errorf("Cancelled.")
 		return exitcode.Interrupted

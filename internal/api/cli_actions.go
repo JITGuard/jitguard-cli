@@ -91,37 +91,6 @@ type ActivePromotion struct {
 	ExpiresAt string
 }
 
-// RequestPromotion is the Promotion summary attached to a request list item.
-type RequestPromotion struct {
-	PromotionID string `json:"promotionId"`
-	Status      string `json:"status"`
-	StartedAt   string `json:"startedAt"`
-	ExpiresAt   string `json:"expiresAt,omitempty"`
-	EndedAt     string `json:"endedAt,omitempty"`
-}
-
-// RequestSummary is one CLI request list item from GET /requests.
-type RequestSummary struct {
-	AccessRequestID string `json:"accessRequestId"`
-	RequesterEmail  string `json:"requesterEmail"`
-	PromotedEmail   string `json:"promotedEmail"`
-	AccountPermissionSet
-	RequestedAt     string            `json:"requestedAt"`
-	DurationSeconds int               `json:"durationSeconds"`
-	Reason          string            `json:"reason"`
-	State           string            `json:"state"`
-	Outcome         string            `json:"outcome,omitempty"`
-	ReasonCode      string            `json:"reasonCode,omitempty"`
-	DisplayState    string            `json:"displayState"`
-	Promotion       *RequestPromotion `json:"promotion"`
-}
-
-// RequestsPage is one page of CLI requests from GET /requests.
-type RequestsPage struct {
-	Items      []RequestSummary `json:"items"`
-	NextCursor *string          `json:"nextCursor"`
-}
-
 // ListActivePromotions paginates the caller's active Promotions for pickers.
 func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, error) {
 	promotions := make([]ActivePromotion, 0)
@@ -129,7 +98,7 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 	cursor := ""
 	for page := 0; page < 100; page++ {
 		query := url.Values{}
-		query.Set("status", "active")
+		query.Set("status", RequestStatusActive)
 		query.Set("limit", "100")
 		if cursor != "" {
 			query.Set("cursor", cursor)
@@ -142,7 +111,7 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 			if item.Promotion == nil {
 				continue
 			}
-			if item.Promotion.PromotionID == "" || item.Promotion.Status != "active" {
+			if item.Promotion.PromotionID == "" || item.Promotion.Status != RequestStatusActive {
 				continue
 			}
 			promotions = append(promotions, ActivePromotion{

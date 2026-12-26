@@ -62,6 +62,10 @@ const (
 	ErrorCodeApprovalNotFound      ErrorCode = "approval_not_found"
 	ErrorCodeNotApprover           ErrorCode = "not_approver"
 	ErrorCodeApprovalNotPending    ErrorCode = "approval_not_pending"
+	ErrorCodeRateLimited           ErrorCode = "rate_limited"
+	ErrorCodeNotFound              ErrorCode = "not_found"
+	ErrorCodePairNotEligible       ErrorCode = "pair_not_eligible"
+	ErrorCodePairAlreadyActive     ErrorCode = "pair_already_active"
 )
 
 // TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401 or 403.
