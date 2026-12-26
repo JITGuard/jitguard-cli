@@ -43,9 +43,6 @@ func runDevicesList(ctx context.Context, inv *Invocation) error {
 	if err != nil {
 		return err
 	}
-	for i := range response.Sessions {
-		response.Sessions[i].Current = response.Sessions[i].SessionID == session.credentials.SessionID
-	}
 	if inv.Output.IsJSON() {
 		return inv.Output.WriteJSON(response)
 	}
@@ -53,15 +50,9 @@ func runDevicesList(ctx context.Context, inv *Invocation) error {
 }
 
 func runDevicesRevoke(ctx context.Context, inv *Invocation, args []string) error {
-	if len(args) == 0 {
-		return &UsageError{Message: "devices revoke requires a session id"}
-	}
-	if len(args) > 1 {
-		return &UsageError{Message: "devices revoke accepts exactly one session id"}
-	}
-	sessionID := strings.TrimSpace(args[0])
-	if sessionID == "" {
-		return &UsageError{Message: "devices revoke requires a session id"}
+	sessionID, err := parseRevokeSessionID(args)
+	if err != nil {
+		return err
 	}
 	session, err := inv.openAuthenticatedSession(ctx)
 	if err != nil {
@@ -74,7 +65,7 @@ func runDevicesRevoke(ctx context.Context, inv *Invocation, args []string) error
 			case http.StatusNotFound:
 				return fmt.Errorf("CLI session %s was not found or does not belong to you", sessionID)
 			case http.StatusForbidden:
-				return fmt.Errorf("you are not allowed to revoke CLI session %s: %s", sessionID, apiErr.DetailText())
+				return fmt.Errorf("revoking CLI session %s was forbidden: %s", sessionID, apiErr.DetailText())
 			}
 		}
 		return err
@@ -98,6 +89,20 @@ func runDevicesRevoke(ctx context.Context, inv *Invocation, args []string) error
 	}
 	inv.Output.Human("Revoked CLI session %s.\n", sessionID)
 	return nil
+}
+
+func parseRevokeSessionID(args []string) (string, error) {
+	if len(args) > 1 {
+		return "", &UsageError{Message: "devices revoke accepts exactly one session id"}
+	}
+	var sessionID string
+	if len(args) == 1 {
+		sessionID = strings.TrimSpace(args[0])
+	}
+	if sessionID == "" {
+		return "", &UsageError{Message: "devices revoke requires a session id"}
+	}
+	return sessionID, nil
 }
 
 func renderSessionsTable(out *Output, sessions []api.CliSession) error {

@@ -15,16 +15,21 @@ type authenticatedSession struct {
 	credentials credstore.Credentials
 }
 
-// openAuthenticatedSession loads endpoint-scoped credentials and wires token refresh into the API client.
-func (inv *Invocation) openAuthenticatedSession(ctx context.Context) (*authenticatedSession, error) {
+// openCredentialSession builds the API client and opens the credential store.
+func (inv *Invocation) openCredentialSession() (*api.Client, credstore.Store, error) {
 	client, err := inv.NewClient()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	store, err := inv.App.OpenStore(inv.Output)
 	if err != nil {
-		return nil, fmt.Errorf("open credential store: %w", err)
+		return nil, nil, fmt.Errorf("open credential store: %w", err)
 	}
+	return client, store, nil
+}
+
+// loadAuthenticatedSession validates endpoint-scoped credentials and wires token refresh into client.
+func (inv *Invocation) loadAuthenticatedSession(ctx context.Context, client *api.Client, store credstore.Store) (*authenticatedSession, error) {
 	endpoint := client.BaseURL()
 	credentials, err := store.Load(ctx, endpoint)
 	if err != nil {
@@ -38,4 +43,13 @@ func (inv *Invocation) openAuthenticatedSession(ctx context.Context) (*authentic
 	}
 	client.SetTokenSource(api.NewSessionSource(store, client))
 	return &authenticatedSession{client: client, store: store, credentials: credentials}, nil
+}
+
+// openAuthenticatedSession loads endpoint-scoped credentials and wires token refresh into the API client.
+func (inv *Invocation) openAuthenticatedSession(ctx context.Context) (*authenticatedSession, error) {
+	client, store, err := inv.openCredentialSession()
+	if err != nil {
+		return nil, err
+	}
+	return inv.loadAuthenticatedSession(ctx, client, store)
 }

@@ -172,7 +172,7 @@ func (inv *Invocation) NewClient() (*api.Client, error) {
 	return client, nil
 }
 
-// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401.
+// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401 or 403.
 func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, error) {
 	client, err := inv.NewClient()
 	if err != nil {

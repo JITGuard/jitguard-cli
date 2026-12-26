@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
-	"github.com/JITGuard/jitguard-cli/internal/credstore"
 )
 
 func logoutCommand() *Command {
@@ -25,86 +24,79 @@ func runLogout(ctx context.Context, inv *Invocation) error {
 	if len(inv.Args) != 0 {
 		return &UsageError{Message: "logout does not accept positional arguments"}
 	}
-	client, err := inv.NewClient()
+	client, store, err := inv.openCredentialSession()
 	if err != nil {
 		return err
 	}
-	store, err := inv.App.OpenStore(inv.Output)
+	session, err := inv.loadAuthenticatedSession(ctx, client, store)
 	if err != nil {
-		return fmt.Errorf("open credential store: %w", err)
-	}
-	endpoint := client.BaseURL()
-	credentials, err := store.Load(ctx, endpoint)
-	switch {
-	case errors.Is(err, credstore.ErrNotFound):
-		if inv.Output.IsJSON() {
-			return inv.Output.Event("logged_out", map[string]any{
-				"alreadyLoggedOut": true,
-				"serverRevoked":    false,
-			})
+		if errors.Is(err, api.ErrNotLoggedIn) {
+			return reportAlreadyLoggedOut(inv.Output, client.BaseURL())
 		}
-		inv.Output.Human("Already logged out; no stored CLI session for %s.\n", endpoint)
-		return nil
-	case err != nil:
-		return fmt.Errorf("load stored credentials: %w", err)
-	case credentials.Endpoint != endpoint:
-		if inv.Output.IsJSON() {
-			return inv.Output.Event("logged_out", map[string]any{
-				"alreadyLoggedOut": true,
-				"serverRevoked":    false,
-			})
-		}
-		inv.Output.Human("Already logged out; no stored CLI session for %s.\n", endpoint)
-		return nil
+		return err
 	}
+	return revokeAndClearCredentials(ctx, inv.Output, session)
+}
 
-	client.SetTokenSource(api.NewSessionSource(store, client))
-	_, revokeErr := client.RevokeSession(ctx, credentials.SessionID)
-	if clearErr := store.Delete(ctx, endpoint); clearErr != nil {
+func revokeAndClearCredentials(ctx context.Context, out *Output, session *authenticatedSession) error {
+	sessionID := session.credentials.SessionID
+	endpoint := session.client.BaseURL()
+	_, revokeErr := session.client.RevokeSession(ctx, sessionID)
+	if clearErr := session.store.Delete(ctx, endpoint); clearErr != nil {
 		if revokeErr != nil {
 			return fmt.Errorf("clear stored credentials: %w (server revocation also failed: %v)", clearErr, revokeErr)
 		}
-		return fmt.Errorf("session %s was revoked but local credentials could not be cleared: %w", credentials.SessionID, clearErr)
+		return fmt.Errorf("session %s was revoked but local credentials could not be cleared: %w", sessionID, clearErr)
 	}
-	if revokeErr != nil {
-		var upgradeErr *api.VersionUnsupportedError
-		if errors.As(revokeErr, &upgradeErr) {
-			return upgradeErr
-		}
-		var apiErr *api.APIError
-		if errors.Is(revokeErr, api.ErrSessionExpired) || (errors.As(revokeErr, &apiErr) && apiErr.StatusCode == http.StatusNotFound) {
-			if inv.Output.IsJSON() {
-				return inv.Output.Event("logged_out", map[string]any{
-					"sessionId":               credentials.SessionID,
-					"serverRevoked":           false,
-					"localCredentialsCleared": true,
-				})
-			}
-			inv.Output.Human("Logged out. CLI session %s was already expired, revoked or no longer exists; local credentials were cleared.\n", credentials.SessionID)
-			return nil
-		}
-		inv.Output.Warnf(
-			"local CLI credentials were cleared, but server-side revocation could not be confirmed for CLI session %s: %v. Revoke this device from Slack (`/jit devices`) or the JITGuard console if it may still be active.",
-			credentials.SessionID,
-			revokeErr,
-		)
-		if inv.Output.IsJSON() {
-			return inv.Output.Event("logged_out", map[string]any{
-				"sessionId":               credentials.SessionID,
-				"serverRevoked":           false,
-				"localCredentialsCleared": true,
-			})
-		}
-		inv.Output.Human("Logged out locally; credentials cleared.\n")
-		return nil
+	if revokeErr == nil {
+		return reportLoggedOut(out, sessionID, true, "Logged out. CLI session %s was revoked and local credentials were cleared.\n", sessionID)
 	}
-	if inv.Output.IsJSON() {
-		return inv.Output.Event("logged_out", map[string]any{
-			"sessionId":               credentials.SessionID,
-			"serverRevoked":           true,
+	if isSessionGone(revokeErr) {
+		return reportLoggedOut(out, sessionID, false, "Logged out. CLI session %s was already expired, revoked or no longer exists; local credentials were cleared.\n", sessionID)
+	}
+	warnRevocationUnconfirmed(out, sessionID, revokeErr)
+	var upgradeErr *api.VersionUnsupportedError
+	if errors.As(revokeErr, &upgradeErr) {
+		return upgradeErr
+	}
+	return reportLoggedOut(out, sessionID, false, "Logged out locally; credentials cleared.\n")
+}
+
+func isSessionGone(err error) bool {
+	if errors.Is(err, api.ErrSessionExpired) {
+		return true
+	}
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+func warnRevocationUnconfirmed(out *Output, sessionID string, revokeErr error) {
+	out.Warnf(
+		"local CLI credentials were cleared, but server-side revocation could not be confirmed for CLI session %s: %v. Revoke this device from Slack (`/jit devices`) or the JITGuard console if it may still be active.",
+		sessionID,
+		revokeErr,
+	)
+}
+
+func reportAlreadyLoggedOut(out *Output, endpoint string) error {
+	if out.IsJSON() {
+		return out.Event("logged_out", map[string]any{
+			"alreadyLoggedOut": true,
+			"serverRevoked":    false,
+		})
+	}
+	out.Human("Already logged out; no stored CLI session for %s.\n", endpoint)
+	return nil
+}
+
+func reportLoggedOut(out *Output, sessionID string, serverRevoked bool, humanFormat string, args ...any) error {
+	if out.IsJSON() {
+		return out.Event("logged_out", map[string]any{
+			"sessionId":               sessionID,
+			"serverRevoked":           serverRevoked,
 			"localCredentialsCleared": true,
 		})
 	}
-	inv.Output.Human("Logged out. CLI session %s was revoked and local credentials were cleared.\n", credentials.SessionID)
+	out.Human(humanFormat, args...)
 	return nil
 }
