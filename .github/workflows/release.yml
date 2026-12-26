@@ -1,23 +1,11 @@
 name: Release
 
-# semantic-release decides the version from the conventional commits on the
-# release branch, pushes the tag and generates the notes. The GitHub plugin
-# creates the release as a draft, uploads the signed assets, and then publishes
-# it.
-#
-# main  -> stable releases
-# next  -> prereleases
-#
-# The signing key lives in a prod-only SSM SecureString:
-#   /jitguard/prod/jitguard-cli/gpg-signing-key
-# It is read through the existing GitHub Actions -> central github-actions ->
-# prod DeploymentRole chain. No dedicated role exists.
+# semantic-release releases the signed CLI through the prod role chain; see README for the flow.
 
 on:
   push:
     branches: [main, next]
-  # Allows the first release (or a rerun) to be started after the signing key
-  # is ready, without waiting for another merge.
+  # workflow_dispatch allows starting the first release after the signing key is ready.
   workflow_dispatch:
 
 permissions:
@@ -34,39 +22,36 @@ concurrency:
 jobs:
   release:
     name: Release
-    # Releases stay switched off until the signing parameter and repository
-    # release settings are ready. Set RELEASES_ENABLED=true to enable them.
+    # Releases stay off until the signing parameter and repository settings are ready.
     if: vars.RELEASES_ENABLED == 'true'
     runs-on: ubuntu-latest
-    # Creates an auditable deployment record. Restrict the environment to the
-    # release branches in GitHub; no reviewers are required for automatic
-    # releases.
+    # Restrict the release environment to release branches; automatic releases need no reviewers.
     environment: release
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # semantic-release needs the full history and every tag.
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # semantic-release 26.0.2 requires Node >= 26.13.
+          # semantic-release 26 requires Node >= 26.13.
           node-version: "26"
           cache: npm
 
       - name: Assume GitHub Actions role
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::993471332178:role/github-actions
           aws-region: eu-west-1
 
       - name: Assume prod deployment role
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-chaining: true
           role-skip-session-tagging: true
@@ -112,7 +97,7 @@ jobs:
           echo "GPG_PASSPHRASE_FILE=$pass_file" >> "$GITHUB_ENV"
 
       - name: Install GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: "~> v2"

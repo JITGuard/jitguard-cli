@@ -11,8 +11,7 @@ import (
 
 func isWindows() bool { return true }
 
-// secureFile replaces the file's DACL with a protected ACE granting full
-// control only to the current user, so no inherited ACEs apply.
+// secureFile replaces the file's DACL with a protected current-user-only ACE.
 func secureFile(path string) error {
 	return restrictToCurrentUser(path)
 }

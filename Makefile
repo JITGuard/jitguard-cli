@@ -1,5 +1,3 @@
-VERSION ?= 0.1.0
-
 .PHONY: build test vet fmt release snapshot check
 
 build:
@@ -14,8 +12,7 @@ vet:
 fmt:
 	test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
-# Build and publish a GitHub Release from the current tag (requires goreleaser).
-# Normal releases are produced by .github/workflows/release.yml, not this target.
+# Build and publish a GitHub Release locally; normal releases run in .github/workflows/release.yml.
 release:
 	goreleaser release --clean
 

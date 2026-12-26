@@ -1,9 +1,4 @@
 // Package api is the shared HTTP client for the versioned public CLI API.
-//
-// Every request advertises the CLI version (User-Agent and
-// X-JitGuard-CLI-Version). Every response is inspected for the server's CLI
-// version compatibility headers: a newer release is warned about on stderr
-// once, and HTTP 426 becomes a VersionUnsupportedError.
 package api
 
 import (
@@ -26,9 +21,7 @@ const (
 	DefaultOrigin = "https://app.jitguard.com"
 	// BasePath is the public versioned CLI API prefix served by CloudFront.
 	BasePath = "/api/v1/cli"
-	// DefaultVersion is the first released CLI version; local builds and an
-	// unset ldflags version use it so they satisfy the server's minimum until a
-	// release raises the floor.
+	// DefaultVersion is used when no build-time version is set.
 	DefaultVersion = "0.1.0"
 	// UserAgentPrefix identifies the CLI in User-Agent headers.
 	UserAgentPrefix = "jitguard-cli/"
@@ -42,17 +35,13 @@ const (
 	maxResponseBytes = 4 << 20
 )
 
-// ErrNotLoggedIn is returned when an authenticated request has no stored
-// session credentials.
+// ErrNotLoggedIn is returned when an authenticated request has no stored session credentials.
 var ErrNotLoggedIn = errors.New("not logged in; run `jitguard login` first")
 
-// ErrSessionExpired is returned when the stored CLI session can no longer be
-// refreshed and the person must log in again.
+// ErrSessionExpired is returned when the stored CLI session can no longer be refreshed.
 var ErrSessionExpired = errors.New("your JITGuard session has expired or was revoked; run `jitguard login` again")
 
-// TokenSource supplies the bearer token for authenticated requests and can
-// refresh stored credentials after a 401. *SessionSource is the production
-// implementation; tests and later commands can wrap it.
+// TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401.
 type TokenSource interface {
 	AccessToken(ctx context.Context) (string, error)
 	Refresh(ctx context.Context) error
@@ -60,11 +49,9 @@ type TokenSource interface {
 
 // Options configures a Client.
 type Options struct {
-	// Endpoint is the API origin (for example https://app.jitguard.com) or a
-	// URL already ending in /api/v1/cli. Empty uses DefaultOrigin.
+	// Endpoint is the API origin or a URL already ending in /api/v1/cli.
 	Endpoint string
 	// Version is the CLI version sent and compared against server headers.
-	// Empty uses DefaultVersion.
 	Version string
 	// HTTPClient overrides the default HTTP client (used by tests).
 	HTTPClient *http.Client
@@ -152,9 +139,7 @@ func (c *Client) SetTokenSource(source TokenSource) {
 	c.tokens = source
 }
 
-// Do sends an authenticated API request and decodes the JSON response into out
-// when it is non-nil. path is relative to /api/v1/cli and must start with "/".
-// A 401 triggers one refresh and retry when the token source supports it.
+// Do sends an authenticated request, refreshes once on 401, and decodes JSON into out.
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
 	if c.tokens == nil {
 		return ErrNotLoggedIn
@@ -169,8 +154,7 @@ type DeviceAuthorizationRequest struct {
 	CLIVersion  string `json:"cliVersion"`
 }
 
-// DeviceAuthorizationResponse is the pending enrolment returned by
-// POST /auth/device.
+// DeviceAuthorizationResponse is the pending enrolment returned by /auth/device.
 type DeviceAuthorizationResponse struct {
 	DeviceCode          string    `json:"deviceCode"`
 	UserCode            string    `json:"userCode"`
@@ -213,9 +197,7 @@ func (c *Client) StartDeviceAuthorization(ctx context.Context, request DeviceAut
 	return &response, nil
 }
 
-// PollDeviceToken polls POST /auth/token with a device-code grant. Pending and
-// failure states are returned as *APIError so the caller can inspect
-// ErrorCode (authorization_pending, slow_down, expired_token, access_denied).
+// PollDeviceToken polls /auth/token with the device-code grant; pending and failure states are *APIError.
 func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string) (*TokenResponse, error) {
 	var response TokenResponse
 	if err := c.do(ctx, http.MethodPost, "/auth/token", deviceCodeGrant{
@@ -349,14 +331,7 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 
 	if response.StatusCode == http.StatusUnauthorized && opts.authenticated && !opts.retried && c.tokens != nil {
 		if err := c.tokens.Refresh(ctx); err != nil {
-			if errors.Is(err, ErrNotLoggedIn) || errors.Is(err, ErrSessionExpired) {
-				return err
-			}
-			var apiErr *APIError
-			if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
-				return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
-			}
-			return err
+			return sessionEndingError(err)
 		}
 		opts.retried = true
 		return c.doPayload(ctx, method, path, payload, out, opts)
@@ -390,6 +365,17 @@ func isSessionEndingErrorCode(code string) bool {
 	}
 }
 
+func sessionEndingError(err error) error {
+	if errors.Is(err, ErrNotLoggedIn) || errors.Is(err, ErrSessionExpired) {
+		return err
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && isSessionEndingErrorCode(apiErr.ErrorCode()) {
+		return fmt.Errorf("%w: %s", ErrSessionExpired, apiErr.DetailText())
+	}
+	return err
+}
+
 func (c *Client) warnIfNewer(header http.Header) {
 	latestHeader := strings.TrimSpace(header.Get(HeaderLatestVersion))
 	if latestHeader == "" {
@@ -417,8 +403,7 @@ func parseRetryAfter(value string) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// Problem is the RFC 7807 problem body the API returns, including its legacy
-// `error` and `message` fields.
+// Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
 	Type      string `json:"type"`
 	Title     string `json:"title"`
@@ -437,8 +422,7 @@ type APIError struct {
 	RetryAfter time.Duration
 }
 
-// ErrorCode returns the stable machine error code from the problem body, for
-// example authorization_pending, slow_down, expired_token or access_denied.
+// ErrorCode returns the stable machine error code from the problem body.
 func (e *APIError) ErrorCode() string { return e.Problem.Error }
 
 // DetailText returns the most specific human explanation available.
@@ -477,8 +461,7 @@ func parseProblem(body []byte) Problem {
 	return problem
 }
 
-// VersionUnsupportedError is returned for HTTP 426: the CLI is below the
-// server's minimum supported version and must be upgraded.
+// VersionUnsupportedError is returned for HTTP 426 when the CLI must be upgraded.
 type VersionUnsupportedError struct {
 	ClientVersion  string
 	MinimumVersion string
@@ -499,8 +482,7 @@ func (e *VersionUnsupportedError) Error() string {
 	return message
 }
 
-// NetworkError wraps a transport failure so callers can show a clear
-// unreachable-server message instead of a raw dial error.
+// NetworkError wraps a transport failure with a clear unreachable-server message.
 type NetworkError struct {
 	Method string
 	URL    string

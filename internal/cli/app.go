@@ -1,7 +1,4 @@
-// Package cli is the command/flag architecture and shared plumbing for the
-// jitguard CLI. Later tickets add commands to the same registry; login is the
-// first command and uses the shared API client, endpoint configuration,
-// credential store, output renderer and exit codes.
+// Package cli is the command/flag architecture and shared plumbing for the jitguard CLI.
 package cli
 
 import (
@@ -21,8 +18,7 @@ import (
 	"github.com/JITGuard/jitguard-cli/internal/exitcode"
 )
 
-// EnvEndpoint overrides the API origin (for example
-// https://dev.app.jitguard.com). --endpoint takes precedence over it.
+// EnvEndpoint overrides the API origin; --endpoint takes precedence over it.
 const EnvEndpoint = "JITGUARD_ENDPOINT"
 
 // Deps holds the process and test seams for the CLI.
@@ -34,11 +30,9 @@ type Deps struct {
 	Hostname   func() (string, error)
 	Platform   string
 	HTTPClient *http.Client
-	// Store injects a credential store directly (tests). When nil, OpenStore
-	// is used.
+	// Store injects a credential store directly (tests); OpenStore is used when nil.
 	Store credstore.Store
-	// OpenStore opens the OS keychain or falls back to a user-only file. The
-	// callback receives any visible fallback warning.
+	// OpenStore opens the OS keychain or file fallback and receives the warning callback.
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
@@ -88,8 +82,7 @@ func defaultSleep(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-// Command is one subcommand. Commands register their own flags alongside the
-// shared global flags parsed by App.
+// Command is one subcommand with its own flags and run function.
 type Command struct {
 	Name        string
 	Summary     string
@@ -144,8 +137,7 @@ type Invocation struct {
 	Args   []string
 }
 
-// UsageError marks invalid invocation or configuration; App renders it with
-// the command usage and exit code 2.
+// UsageError marks invalid invocation or configuration and exits with code 2.
 type UsageError struct {
 	Message string
 }
@@ -178,9 +170,7 @@ func (inv *Invocation) NewClient() (*api.Client, error) {
 	return client, nil
 }
 
-// AuthenticatedClient builds an API client whose bearer token comes from the
-// credential store, refreshing rotated tokens on 401. Login uses NewClient;
-// later commands use this helper.
+// AuthenticatedClient builds an API client whose bearer token comes from store and refreshes rotated tokens on 401.
 func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, error) {
 	client, err := inv.NewClient()
 	if err != nil {
@@ -190,8 +180,7 @@ func (inv *Invocation) AuthenticatedClient(store credstore.Store) (*api.Client, 
 	return client, nil
 }
 
-// OpenStore returns the injected credential store or opens the OS keychain /
-// file fallback, routing any visible fallback warning to stderr.
+// OpenStore returns the injected credential store or opens the OS keychain or file fallback.
 func (a *App) OpenStore(out *Output) (credstore.Store, error) {
 	if a.deps.Store != nil {
 		return a.deps.Store, nil
@@ -201,8 +190,7 @@ func (a *App) OpenStore(out *Output) (credstore.Store, error) {
 	})
 }
 
-// Run parses args and executes the selected command, returning a process exit
-// code from internal/exitcode.
+// Run parses args and executes the selected command, returning an exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
 	var globals GlobalOptions
 	var versionFlag bool
@@ -335,15 +323,19 @@ func (a *App) printCommandUsage(w io.Writer, command *Command) {
 	fs.PrintDefaults()
 }
 
-func (a *App) runVersion(out *Output) int {
+func renderVersion(out *Output, version string) error {
 	if out.IsJSON() {
-		if err := out.WriteJSON(map[string]string{"version": a.deps.Version}); err != nil {
-			out.Errorf("Error: %v", err)
-			return exitcode.Error
-		}
-		return exitcode.OK
+		return out.WriteJSON(map[string]string{"version": version})
 	}
-	out.Human("jitguard %s\n", a.deps.Version)
+	out.Human("jitguard %s\n", version)
+	return nil
+}
+
+func (a *App) runVersion(out *Output) int {
+	if err := renderVersion(out, a.deps.Version); err != nil {
+		out.Errorf("Error: %v", err)
+		return exitcode.Error
+	}
 	return exitcode.OK
 }
 
@@ -357,14 +349,7 @@ func versionCommand() *Command {
 			if len(inv.Args) != 0 {
 				return &UsageError{Message: "version does not accept positional arguments"}
 			}
-			if inv.Output.IsJSON() {
-				if err := inv.Output.WriteJSON(map[string]string{"version": inv.App.deps.Version}); err != nil {
-					return err
-				}
-				return nil
-			}
-			inv.Output.Human("jitguard %s\n", inv.App.deps.Version)
-			return nil
+			return renderVersion(inv.Output, inv.App.deps.Version)
 		},
 	}
 }

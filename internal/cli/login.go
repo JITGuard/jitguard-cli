@@ -12,11 +12,9 @@ import (
 )
 
 const (
-	// maxCodeReissues bounds how many times an expired user code is silently
-	// replaced before login gives up (initial code + 3 reissues = 4 attempts).
+	// maxCodeReissues bounds reissued codes before login gives up (initial + 3).
 	maxCodeReissues = 3
-	// maxConsecutiveNetworkErrors allows two retries (three attempts total)
-	// before a transport failure ends login.
+	// maxConsecutiveNetworkErrors allows two retries before a transport failure ends login.
 	maxConsecutiveNetworkErrors = 2
 	// slowDownIncrement is added to the poll interval after slow_down.
 	slowDownIncrement = 5 * time.Second
@@ -100,7 +98,7 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 			if storeErr != nil {
 				return fmt.Errorf("login succeeded but credentials could not be stored: %w", storeErr)
 			}
-			if saveErr := store.Save(ctx, api.CredentialsFromToken(token)); saveErr != nil {
+			if saveErr := store.Save(ctx, api.CredentialsFromToken(token, client.BaseURL())); saveErr != nil {
 				return fmt.Errorf("login succeeded but credentials could not be stored: %w", saveErr)
 			}
 			return printLoginSuccess(inv.Output, token)

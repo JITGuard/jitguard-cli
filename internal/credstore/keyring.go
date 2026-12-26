@@ -2,6 +2,8 @@ package credstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,17 +13,33 @@ import (
 
 const (
 	// ServiceName is the keyring service under which CLI credentials live.
-	ServiceName = "jitguard-cli"
-	// AccountName is the keyring account entry holding the current session.
-	AccountName = "credentials"
+	ServiceName  = "jitguard-cli"
+	probeAccount = "credentials"
 )
 
-// Keyring is the subset of the OS keychain operations the CLI needs. It
-// matches *github.com/zalando/go-keyring and is a seam for tests.
+// Keyring is the subset of OS keychain operations the CLI needs.
 type Keyring interface {
 	Set(service, user, secret string) error
 	Get(service, user string) (string, error)
 	Delete(service, user string) error
+}
+
+// keyringCoordinate identifies one entry in the OS keychain.
+type keyringCoordinate struct {
+	service string
+	account string
+}
+
+func (c keyringCoordinate) get(ring Keyring) (string, error) {
+	return ring.Get(c.service, c.account)
+}
+
+func (c keyringCoordinate) set(ring Keyring, secret string) error {
+	return ring.Set(c.service, c.account, secret)
+}
+
+func (c keyringCoordinate) delete(ring Keyring) error {
+	return ring.Delete(c.service, c.account)
 }
 
 // keyringBackend adapts the package-level zalando/go-keyring functions.
@@ -42,12 +60,16 @@ func (keyringBackend) Delete(service, user string) error {
 type keyringStore struct {
 	ring    Keyring
 	service string
-	account string
 }
 
-// NewKeyringStore stores credentials as a JSON secret in the OS keychain.
-func NewKeyringStore(ring Keyring, service, account string) Store {
-	return &keyringStore{ring: ring, service: service, account: account}
+// NewKeyringStore stores endpoint-scoped credentials as JSON in the OS keychain.
+func NewKeyringStore(ring Keyring, service string) Store {
+	return &keyringStore{ring: ring, service: service}
+}
+
+func (s *keyringStore) coordinate(endpoint string) keyringCoordinate {
+	sum := sha256.Sum256([]byte(endpoint))
+	return keyringCoordinate{service: s.service, account: "credentials-" + hex.EncodeToString(sum[:])}
 }
 
 func (s *keyringStore) Save(ctx context.Context, credentials Credentials) error {
@@ -61,17 +83,17 @@ func (s *keyringStore) Save(ctx context.Context, credentials Credentials) error 
 	if err != nil {
 		return fmt.Errorf("encode credentials: %w", err)
 	}
-	if err := s.ring.Set(s.service, s.account, string(secret)); err != nil {
+	if err := s.coordinate(credentials.Endpoint).set(s.ring, string(secret)); err != nil {
 		return fmt.Errorf("save credentials to OS keychain: %w", err)
 	}
 	return nil
 }
 
-func (s *keyringStore) Load(ctx context.Context) (Credentials, error) {
+func (s *keyringStore) Load(ctx context.Context, endpoint string) (Credentials, error) {
 	if err := checkContext(ctx); err != nil {
 		return Credentials{}, err
 	}
-	secret, err := s.ring.Get(s.service, s.account)
+	secret, err := s.coordinate(endpoint).get(s.ring)
 	if err != nil {
 		if errors.Is(err, keyring.ErrNotFound) {
 			return Credentials{}, ErrNotFound
@@ -85,41 +107,42 @@ func (s *keyringStore) Load(ctx context.Context) (Credentials, error) {
 	if err := validate(credentials); err != nil {
 		return Credentials{}, err
 	}
+	if credentials.Endpoint != endpoint {
+		return Credentials{}, ErrNotFound
+	}
 	return credentials, nil
 }
 
-func (s *keyringStore) Delete(ctx context.Context) error {
+func (s *keyringStore) Delete(ctx context.Context, endpoint string) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if err := s.ring.Delete(s.service, s.account); err != nil && !errors.Is(err, keyring.ErrNotFound) {
+	if err := s.coordinate(endpoint).delete(s.ring); err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return fmt.Errorf("delete credentials from OS keychain: %w", err)
 	}
 	return nil
 }
 
-// Open selects the OS keychain when it is usable and otherwise falls back to a
-// user-only credentials file, calling warn once with a visible explanation.
+// Open selects the OS keychain when usable, otherwise a user-only file fallback.
 func Open(warn func(message string)) (Store, error) {
-	path, err := DefaultPath()
-	if err != nil {
-		return nil, err
-	}
-	return OpenWith(warn, keyringBackend{}, path)
+	return open(warn, keyringBackend{}, DefaultPath)
 }
 
 // OpenWith is Open with the keyring and fallback path injected for tests.
 func OpenWith(warn func(message string), ring Keyring, path string) (Store, error) {
-	keychain := NewKeyringStore(ring, ServiceName, AccountName)
+	return open(warn, ring, func() (string, error) { return path, nil })
+}
 
-	// Probe without writing: a missing entry still proves the keychain is
-	// reachable. Any other error means headless/unavailable and triggers the
-	// file fallback.
-	_, err := ring.Get(ServiceName, AccountName)
+func open(warn func(message string), ring Keyring, fallbackPath func() (string, error)) (Store, error) {
+	probe := keyringCoordinate{service: ServiceName, account: probeAccount}
+	_, err := probe.get(ring)
 	if err == nil || errors.Is(err, keyring.ErrNotFound) {
-		return keychain, nil
+		return NewKeyringStore(ring, ServiceName), nil
 	}
-
+	path, pathErr := fallbackPath()
+	if pathErr != nil {
+		return nil, fmt.Errorf("OS keychain unavailable (%v) and fallback credentials path could not be resolved: %w", err, pathErr)
+	}
 	file, fileErr := NewFileStore(path)
 	if fileErr != nil {
 		return nil, fmt.Errorf("OS keychain unavailable (%v) and fallback credentials file could not be prepared: %w", err, fileErr)

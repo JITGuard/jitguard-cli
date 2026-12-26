@@ -1,9 +1,4 @@
-// Package credstore persists the CLI session credentials.
-//
-// The preferred backend is the OS keychain (macOS Keychain, Windows Credential
-// Manager, Linux Secret Service). Where no keychain is available the CLI falls
-// back to a user-only file and emits a visible warning. Tokens are never
-// accepted as command-line flags and must never be logged.
+// Package credstore persists CLI session credentials per API endpoint.
 package credstore
 
 import (
@@ -13,13 +8,12 @@ import (
 	"time"
 )
 
-// ErrNotFound is returned by Load when no credentials have been stored.
+// ErrNotFound is returned by Load when no credentials exist for the endpoint.
 var ErrNotFound = errors.New("no stored CLI credentials")
 
-// Credentials is the session issued by POST /cli/auth/token. The JSON shape is
-// the keyring secret and the fallback file body; it must never be printed or
-// logged.
+// Credentials is a stored CLI session bound to one API endpoint.
 type Credentials struct {
+	Endpoint             string    `json:"endpoint"`
 	SessionID            string    `json:"sessionId"`
 	AccessToken          string    `json:"accessToken"`
 	RefreshToken         string    `json:"refreshToken"`
@@ -27,16 +21,17 @@ type Credentials struct {
 	AccessTokenExpiresAt time.Time `json:"accessTokenExpiresAt"`
 }
 
-// Store is the credential storage seam. Save replaces any existing
-// credentials; Load returns ErrNotFound when none exist; Delete is idempotent.
+// Store saves credentials for their endpoint and loads or deletes one endpoint's credentials.
 type Store interface {
 	Save(ctx context.Context, credentials Credentials) error
-	Load(ctx context.Context) (Credentials, error)
-	Delete(ctx context.Context) error
+	Load(ctx context.Context, endpoint string) (Credentials, error)
+	Delete(ctx context.Context, endpoint string) error
 }
 
 func validate(credentials Credentials) error {
 	switch {
+	case credentials.Endpoint == "":
+		return errors.New("stored credentials are missing endpoint")
 	case credentials.SessionID == "":
 		return errors.New("stored credentials are missing sessionId")
 	case credentials.AccessToken == "":

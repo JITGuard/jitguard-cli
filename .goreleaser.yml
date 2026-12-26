@@ -1,12 +1,4 @@
-# GoReleaser configuration for the JIT Guard CLI.
-#
-# CI verifies cross-platform static builds and `goreleaser check`. The Release
-# workflow runs `goreleaser release --clean --skip=publish` with
-# GORELEASER_CURRENT_TAG set to semantic-release's tag. That override matters:
-# when a stable tag and a prerelease tag point at the same commit, GoReleaser's
-# own detection can pick the prerelease and build the wrong asset names.
-# GoReleaser builds and signs the artifacts; semantic-release creates the
-# GitHub Release as a draft, uploads the assets, then publishes it.
+# GoReleaser builds and signs the CLI archives; semantic-release owns releases and notes.
 version: 2
 
 project_name: jitguard
@@ -51,8 +43,7 @@ signs:
       - "--batch"
       - "--pinentry-mode"
       - "loopback"
-      # The passphrase is read from a file in the ephemeral runner, never an
-      # argument or an environment variable.
+      # The passphrase is read from a file in the runner, never an argument or environment variable.
       - "--passphrase-file"
       - "{{ .Env.GPG_PASSPHRASE_FILE }}"
       - "--local-user"
@@ -63,8 +54,7 @@ signs:
       - "${artifact}"
 
 release:
-  # semantic-release creates and publishes the GitHub Release. Keep this draft
-  # so a manual `goreleaser release` can never publish an un-reviewed release.
+  # semantic-release creates and publishes the GitHub Release; keep draft so manual runs cannot publish.
   draft: true
 
 # semantic-release owns the release notes.

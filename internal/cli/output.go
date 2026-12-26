@@ -6,10 +6,7 @@ import (
 	"io"
 )
 
-// Output renders command output. Human mode writes prose/instructions to
-// stdout and warnings/errors to stderr. JSON mode writes machine-readable JSON
-// to stdout (NDJSON events for commands like login) while warnings and errors
-// stay on stderr, so `--json` stdout is never polluted.
+// Output renders stdout and stderr in human or machine-readable JSON mode.
 type Output struct {
 	out  io.Writer
 	err  io.Writer
@@ -44,8 +41,7 @@ func (o *Output) Human(format string, args ...any) {
 	fmt.Fprintf(o.out, format, args...)
 }
 
-// WriteJSON writes one JSON document to stdout in JSON mode and does nothing
-// in human mode.
+// WriteJSON writes one JSON document to stdout in JSON mode and does nothing in human mode.
 func (o *Output) WriteJSON(value any) error {
 	if !o.json {
 		return nil
@@ -55,8 +51,7 @@ func (o *Output) WriteJSON(value any) error {
 	return encoder.Encode(value)
 }
 
-// Event writes a JSON object with an "event" field to stdout in JSON mode and
-// does nothing in human mode. It is the NDJSON helper for streaming commands.
+// Event writes a JSON object with an event field to stdout in JSON mode.
 func (o *Output) Event(name string, fields map[string]any) error {
 	if !o.json {
 		return nil

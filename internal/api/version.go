@@ -2,9 +2,7 @@ package api
 
 import "strings"
 
-// semver is the subset of semantic versions the CLI version contract uses:
-// major.minor.patch with an optional dot-separated prerelease (a leading v and
-// build metadata are tolerated).
+// semver is the major.minor.patch subset used by the CLI version contract.
 type semver struct {
 	major      string
 	minor      string

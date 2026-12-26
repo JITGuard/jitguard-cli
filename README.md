@@ -39,6 +39,11 @@ and stores a CLI session:
   file (user-only ACL on Windows) at the per-user config directory, with a
   visible warning on stderr.
 
+Credentials are scoped to the resolved API endpoint, so a dev session and a
+production session stay separate and a credential stored for one endpoint is
+never used against another. The OS keychain is probed first; the fallback file
+path is resolved only when falling back.
+
 Tokens are never accepted as command-line flags and never printed or logged.
 When a login code expires mid-login, the CLI quietly requests and prints a new
 one, up to a bounded number of reissues, before exiting non-zero.
@@ -81,6 +86,20 @@ Commands currently available: `login`, `version` and `help`. Request, status,
 approval and device-management commands ship in follow-up tickets on the same
 shared client, endpoint, output, exit-code and credential-store plumbing.
 
+## Releasing
+
+Releases run from `.github/workflows/release.yml` on `main` (stable) and `next`
+(prerelease), gated behind the `RELEASES_ENABLED` repository variable.
+semantic-release decides the version from Conventional Commits and creates the
+GitHub Release as a draft; GoReleaser builds, checksums and signs the archives
+with the prod-only SSM signing parameter
+`/jitguard/prod/jitguard-cli/gpg-signing-key` via the shared GitHub Actions to
+github-actions to DeploymentRole chain. A manual `goreleaser release` must set
+`GORELEASER_CURRENT_TAG` to the semantic-release tag because GoReleaser's own
+tag detection can pick a prerelease when stable and prerelease tags share a
+commit. CI validates `.releaserc.json`, runs `goreleaser check`, and scans the
+checked-out tree with gitleaks.
+
 ## Development
 
 ```sh
@@ -90,6 +109,4 @@ gofmt -l .
 ```
 
 CI runs formatting, vet, build, tests and cross-platform snapshot builds for
-`darwin`, `linux` and `windows` on `amd64` and `arm64`. Releases use
-semantic-release with GoReleaser (`.releaserc.json`, `.goreleaser.yml`), gated
-behind the `RELEASES_ENABLED` repository variable.
+`darwin`, `linux` and `windows` on `amd64` and `arm64`, plus secret scanning.

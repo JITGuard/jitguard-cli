@@ -13,8 +13,7 @@ type fileStore struct {
 	path string
 }
 
-// DefaultPath returns the per-user fallback credentials path. It is only used
-// when the OS keychain is unavailable.
+// DefaultPath returns the per-user fallback credentials file path.
 func DefaultPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
@@ -23,9 +22,7 @@ func DefaultPath() (string, error) {
 	return filepath.Join(dir, "jitguard-cli", "credentials.json"), nil
 }
 
-// NewFileStore prepares the fallback credentials file location. The file is
-// written with 0600 permissions (a user-only ACL on Windows) in a 0700
-// directory.
+// NewFileStore prepares the user-only fallback credentials file location.
 func NewFileStore(path string) (Store, error) {
 	if path == "" {
 		return nil, errors.New("credentials file path is empty")
@@ -40,25 +37,30 @@ func NewFileStore(path string) (Store, error) {
 	return &fileStore{path: path}, nil
 }
 
-func (s *fileStore) Save(ctx context.Context, credentials Credentials) error {
-	if err := checkContext(ctx); err != nil {
-		return err
+func (s *fileStore) read() (map[string]Credentials, error) {
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]Credentials{}, nil
+		}
+		return nil, fmt.Errorf("read credentials file: %w", err)
 	}
-	if err := validate(credentials); err != nil {
-		return err
+	var stored map[string]Credentials
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, fmt.Errorf("decode stored credentials: %w", err)
 	}
-	data, err := json.Marshal(credentials)
+	if stored == nil {
+		stored = map[string]Credentials{}
+	}
+	return stored, nil
+}
+
+func (s *fileStore) write(stored map[string]Credentials) error {
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return fmt.Errorf("encode credentials: %w", err)
 	}
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create credentials directory: %w", err)
-	}
-	if err := secureDir(dir); err != nil {
-		return fmt.Errorf("secure credentials directory: %w", err)
-	}
-
 	tmp, err := os.CreateTemp(dir, ".credentials-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temporary credentials file: %w", err)
@@ -98,33 +100,59 @@ func (s *fileStore) Save(ctx context.Context, credentials Credentials) error {
 	return nil
 }
 
-func (s *fileStore) Load(ctx context.Context) (Credentials, error) {
+func (s *fileStore) Save(ctx context.Context, credentials Credentials) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := validate(credentials); err != nil {
+		return err
+	}
+	stored, err := s.read()
+	if err != nil {
+		return err
+	}
+	stored[credentials.Endpoint] = credentials
+	return s.write(stored)
+}
+
+func (s *fileStore) Load(ctx context.Context, endpoint string) (Credentials, error) {
 	if err := checkContext(ctx); err != nil {
 		return Credentials{}, err
 	}
-	data, err := os.ReadFile(s.path)
+	stored, err := s.read()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return Credentials{}, ErrNotFound
-		}
-		return Credentials{}, fmt.Errorf("read credentials file: %w", err)
+		return Credentials{}, err
 	}
-	var credentials Credentials
-	if err := json.Unmarshal(data, &credentials); err != nil {
-		return Credentials{}, fmt.Errorf("decode stored credentials: %w", err)
+	credentials, ok := stored[endpoint]
+	if !ok {
+		return Credentials{}, ErrNotFound
 	}
 	if err := validate(credentials); err != nil {
 		return Credentials{}, err
 	}
+	if credentials.Endpoint != endpoint {
+		return Credentials{}, ErrNotFound
+	}
 	return credentials, nil
 }
 
-func (s *fileStore) Delete(ctx context.Context) error {
+func (s *fileStore) Delete(ctx context.Context, endpoint string) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("delete credentials file: %w", err)
+	stored, err := s.read()
+	if err != nil {
+		return err
 	}
-	return nil
+	if _, ok := stored[endpoint]; !ok {
+		return nil
+	}
+	delete(stored, endpoint)
+	if len(stored) == 0 {
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("delete credentials file: %w", err)
+		}
+		return nil
+	}
+	return s.write(stored)
 }

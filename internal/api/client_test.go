@@ -17,35 +17,67 @@ import (
 )
 
 type memoryStore struct {
-	mu      sync.Mutex
-	creds   credstore.Credentials
-	present bool
-	saves   int
+	mu    sync.Mutex
+	creds map[string]credstore.Credentials
+	saves int
 }
 
 func (m *memoryStore) Save(_ context.Context, credentials credstore.Credentials) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.creds = credentials
-	m.present = true
+	if m.creds == nil {
+		m.creds = map[string]credstore.Credentials{}
+	}
+	m.creds[credentials.Endpoint] = credentials
 	m.saves++
 	return nil
 }
 
-func (m *memoryStore) Load(_ context.Context) (credstore.Credentials, error) {
+func (m *memoryStore) Load(_ context.Context, endpoint string) (credstore.Credentials, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.present {
+	credentials, ok := m.creds[endpoint]
+	if !ok {
 		return credstore.Credentials{}, credstore.ErrNotFound
 	}
-	return m.creds, nil
+	return credentials, nil
 }
 
-func (m *memoryStore) Delete(_ context.Context) error {
+func (m *memoryStore) Delete(_ context.Context, endpoint string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.present = false
+	delete(m.creds, endpoint)
 	return nil
+}
+
+type staticStore struct {
+	credentials credstore.Credentials
+}
+
+func (s staticStore) Save(context.Context, credstore.Credentials) error { return nil }
+
+func (s staticStore) Load(context.Context, string) (credstore.Credentials, error) {
+	return s.credentials, nil
+}
+
+func (s staticStore) Delete(context.Context, string) error { return nil }
+
+type stubTokenSource struct {
+	access  string
+	refresh error
+}
+
+func (s stubTokenSource) AccessToken(context.Context) (string, error) { return s.access, nil }
+
+func (s stubTokenSource) Refresh(context.Context) error { return s.refresh }
+
+func apiEndpoint(t *testing.T, serverURL string) string {
+	t.Helper()
+	endpoint, err := api.BuildBaseURL(serverURL)
+	if err != nil {
+		t.Fatalf("BuildBaseURL(%q) error = %v", serverURL, err)
+	}
+	return endpoint
 }
 
 func deviceResponse() map[string]any {
@@ -449,8 +481,10 @@ func TestAuthenticatedDoAttachesAccessTokenAndRefreshesOnceOn401(t *testing.T) {
 	}))
 	defer server.Close()
 
+	endpoint := apiEndpoint(t, server.URL)
 	store := &memoryStore{}
 	if err := store.Save(t.Context(), credstore.Credentials{
+		Endpoint:             endpoint,
 		SessionID:            "session-1",
 		AccessToken:          oldAccess,
 		RefreshToken:         oldRefresh,
@@ -480,12 +514,15 @@ func TestAuthenticatedDoAttachesAccessTokenAndRefreshesOnceOn401(t *testing.T) {
 	if refreshBody["grantType"] != "refresh_token" || refreshBody["refreshToken"] != oldRefresh {
 		t.Fatalf("refresh body = %v", refreshBody)
 	}
-	updated, err := store.Load(t.Context())
+	updated, err := store.Load(t.Context(), endpoint)
 	if err != nil {
 		t.Fatalf("store.Load() error = %v", err)
 	}
 	if updated.AccessToken != newAccess || updated.RefreshToken != newRefresh {
 		t.Fatalf("stored credentials = %+v, want rotated tokens saved", updated)
+	}
+	if updated.Endpoint != endpoint {
+		t.Fatalf("stored credentials endpoint = %q, want %q", updated.Endpoint, endpoint)
 	}
 }
 
@@ -517,8 +554,10 @@ func TestAuthenticatedDoMapsRefreshInvalidGrantToErrSessionExpired(t *testing.T)
 	}))
 	defer server.Close()
 
+	endpoint := apiEndpoint(t, server.URL)
 	store := &memoryStore{}
 	if err := store.Save(t.Context(), credstore.Credentials{
+		Endpoint:             endpoint,
 		SessionID:            "session-1",
 		AccessToken:          "old-access",
 		RefreshToken:         "old-refresh",
@@ -535,6 +574,89 @@ func TestAuthenticatedDoMapsRefreshInvalidGrantToErrSessionExpired(t *testing.T)
 	err = client.Do(t.Context(), http.MethodGet, "/sessions", nil, nil)
 	if !errors.Is(err, api.ErrSessionExpired) {
 		t.Fatalf("Do() error = %v, want ErrSessionExpired", err)
+	}
+}
+
+func TestAuthenticatedDoMapsTokenSourceSessionEndingErrorToErrSessionExpired(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"title": "Unauthorized", "error": "unauthorized"})
+	}))
+	defer server.Close()
+
+	client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	client.SetTokenSource(stubTokenSource{
+		access: "access",
+		refresh: &api.APIError{
+			StatusCode: http.StatusBadRequest,
+			Problem:    api.Problem{Error: "invalid_grant", Detail: "refresh token already used"},
+		},
+	})
+	err = client.Do(t.Context(), http.MethodGet, "/sessions", nil, nil)
+	if !errors.Is(err, api.ErrSessionExpired) {
+		t.Fatalf("Do() error = %v, want ErrSessionExpired", err)
+	}
+	if !strings.Contains(err.Error(), "refresh token already used") {
+		t.Fatalf("Do() error = %q, want server detail", err)
+	}
+}
+
+func TestAuthenticatedDoTreatsCredentialsForAnotherEndpointAsNotLoggedIn(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("server must not be called with credentials for another endpoint")
+	}))
+	defer server.Close()
+
+	store := &memoryStore{}
+	if err := store.Save(t.Context(), credstore.Credentials{
+		Endpoint:             "https://dev.app.jitguard.com/api/v1/cli",
+		SessionID:            "session-dev",
+		AccessToken:          "dev-access",
+		RefreshToken:         "dev-refresh",
+		TokenType:            "Bearer",
+		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("store.Save() error = %v", err)
+	}
+	client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	client.SetTokenSource(api.NewSessionSource(store, client))
+	err = client.Do(t.Context(), http.MethodGet, "/sessions", nil, nil)
+	if !errors.Is(err, api.ErrNotLoggedIn) {
+		t.Fatalf("Do() error = %v, want ErrNotLoggedIn", err)
+	}
+}
+
+func TestSessionSourceRejectsCredentialBoundToAnotherEndpoint(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("server must not be called for a mismatched credential")
+	}))
+	defer server.Close()
+
+	client, err := api.NewClient(api.Options{Endpoint: server.URL, Version: "0.1.0"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	store := staticStore{credentials: credstore.Credentials{
+		Endpoint:             "https://dev.app.jitguard.com/api/v1/cli",
+		SessionID:            "session-dev",
+		AccessToken:          "dev-access",
+		RefreshToken:         "dev-refresh",
+		TokenType:            "Bearer",
+		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
+	}}
+	source := api.NewSessionSource(store, client)
+	if _, err := source.AccessToken(t.Context()); !errors.Is(err, api.ErrNotLoggedIn) {
+		t.Fatalf("AccessToken() error = %v, want ErrNotLoggedIn", err)
+	}
+	if err := source.Refresh(t.Context()); !errors.Is(err, api.ErrNotLoggedIn) {
+		t.Fatalf("Refresh() error = %v, want ErrNotLoggedIn", err)
 	}
 }
 

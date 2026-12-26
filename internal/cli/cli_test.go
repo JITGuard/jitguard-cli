@@ -34,11 +34,14 @@ const (
 var fixedNow = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 type fakeStore struct {
-	mu      sync.Mutex
-	creds   credstore.Credentials
-	saved   []credstore.Credentials
-	present bool
-	saveErr error
+	mu         sync.Mutex
+	byEndpoint map[string]credstore.Credentials
+	saved      []credstore.Credentials
+	saveErr    error
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{byEndpoint: map[string]credstore.Credentials{}}
 }
 
 func (f *fakeStore) Save(_ context.Context, credentials credstore.Credentials) error {
@@ -47,32 +50,38 @@ func (f *fakeStore) Save(_ context.Context, credentials credstore.Credentials) e
 	if f.saveErr != nil {
 		return f.saveErr
 	}
-	f.creds = credentials
+	if f.byEndpoint == nil {
+		f.byEndpoint = map[string]credstore.Credentials{}
+	}
+	f.byEndpoint[credentials.Endpoint] = credentials
 	f.saved = append(f.saved, credentials)
-	f.present = true
 	return nil
 }
 
-func (f *fakeStore) Load(_ context.Context) (credstore.Credentials, error) {
+func (f *fakeStore) Load(_ context.Context, endpoint string) (credstore.Credentials, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.present {
+	credentials, ok := f.byEndpoint[endpoint]
+	if !ok {
 		return credstore.Credentials{}, credstore.ErrNotFound
 	}
-	return f.creds, nil
+	return credentials, nil
 }
 
-func (f *fakeStore) Delete(_ context.Context) error {
+func (f *fakeStore) Delete(_ context.Context, endpoint string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.present = false
+	delete(f.byEndpoint, endpoint)
 	return nil
 }
 
 func (f *fakeStore) snapshot() (creds credstore.Credentials, saves int, present bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.creds, len(f.saved), f.present
+	if len(f.saved) > 0 {
+		creds = f.saved[len(f.saved)-1]
+	}
+	return creds, len(f.saved), len(f.byEndpoint) > 0
 }
 
 type fakeSleeper struct {
@@ -118,7 +127,7 @@ func newHarness(t *testing.T, handler http.Handler) *harness {
 	h := &harness{
 		t:       t,
 		server:  httptest.NewServer(handler),
-		store:   &fakeStore{},
+		store:   newFakeStore(),
 		sleeper: &fakeSleeper{},
 		env:     map[string]string{},
 		now:     fixedNow,
@@ -201,80 +210,131 @@ func decodeBody(t *testing.T, r *http.Request) map[string]any {
 	return body
 }
 
-func TestLoginApprovalStoresCredentialsAndPrintsInstruction(t *testing.T) {
-	var mu sync.Mutex
-	deviceCalls := 0
-	tokenCalls := 0
-	var tokenBodies []map[string]any
-	var userAgents, versionHeaders []string
+type loginRecorder struct {
+	mu             sync.Mutex
+	deviceCalls    int
+	tokenCalls     int
+	deviceBodies   []map[string]any
+	tokenBodies    []map[string]any
+	userAgents     []string
+	versionHeaders []string
+}
 
+func newApprovalHandler(t *testing.T, pendingPolls int) (http.Handler, *loginRecorder) {
+	t.Helper()
+	rec := &loginRecorder{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		userAgents = append(userAgents, r.Header.Get("User-Agent"))
-		versionHeaders = append(versionHeaders, r.Header.Get("X-JitGuard-CLI-Version"))
-		mu.Unlock()
+		rec.mu.Lock()
+		rec.userAgents = append(rec.userAgents, r.Header.Get("User-Agent"))
+		rec.versionHeaders = append(rec.versionHeaders, r.Header.Get("X-JitGuard-CLI-Version"))
+		rec.mu.Unlock()
+		headers := map[string]string{
+			"X-JitGuard-CLI-Latest-Version":  testVersion,
+			"X-JitGuard-CLI-Minimum-Version": testVersion,
+		}
 		switch r.URL.Path {
 		case "/api/v1/cli/auth/device":
 			body := decodeBody(t, r)
-			if body["deviceLabel"] != "laptop-1" || body["platform"] != "linux/amd64" || body["cliVersion"] != testVersion {
-				t.Errorf("device request body = %v", body)
-			}
-			mu.Lock()
-			deviceCalls++
-			mu.Unlock()
-			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), map[string]string{
-				"X-JitGuard-CLI-Latest-Version":  testVersion,
-				"X-JitGuard-CLI-Minimum-Version": testVersion,
-			})
+			rec.mu.Lock()
+			rec.deviceCalls++
+			rec.deviceBodies = append(rec.deviceBodies, body)
+			rec.mu.Unlock()
+			writeJSON(w, http.StatusOK, deviceBody(testDevice, testUserCode, testPhrase), headers)
 		case "/api/v1/cli/auth/token":
 			body := decodeBody(t, r)
-			mu.Lock()
-			tokenCalls++
-			call := tokenCalls
-			tokenBodies = append(tokenBodies, body)
-			mu.Unlock()
-			if call == 1 {
+			rec.mu.Lock()
+			rec.tokenCalls++
+			call := rec.tokenCalls
+			rec.tokenBodies = append(rec.tokenBodies, body)
+			rec.mu.Unlock()
+			if call <= pendingPolls {
 				writeProblem(w, http.StatusBadRequest, "authorization_pending", "The enrolment is still awaiting confirmation")
 				return
 			}
-			writeJSON(w, http.StatusOK, tokenBody(testSessionID), map[string]string{
-				"X-JitGuard-CLI-Latest-Version":  testVersion,
-				"X-JitGuard-CLI-Minimum-Version": testVersion,
-			})
+			writeJSON(w, http.StatusOK, tokenBody(testSessionID), headers)
 		default:
 			http.NotFound(w, r)
 		}
 	})
+	return handler, rec
+}
 
+func TestLoginEnrolsDeviceAndPollsUntilApproval(t *testing.T) {
+	handler, rec := newApprovalHandler(t, 1)
 	h := newHarness(t, handler)
 	code := h.run("login", "--endpoint", h.server.URL)
-
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q stdout=%q", code, h.stderr.String(), h.stdout.String())
 	}
-	mu.Lock()
-	devices, tokens := deviceCalls, tokenCalls
-	mu.Unlock()
+	rec.mu.Lock()
+	devices, tokens := rec.deviceCalls, rec.tokenCalls
+	deviceBodies := append([]map[string]any(nil), rec.deviceBodies...)
+	tokenBodies := append([]map[string]any(nil), rec.tokenBodies...)
+	userAgents := append([]string(nil), rec.userAgents...)
+	versionHeaders := append([]string(nil), rec.versionHeaders...)
+	rec.mu.Unlock()
 	if devices != 1 || tokens != 2 {
 		t.Fatalf("device calls = %d, token calls = %d, want 1 and 2", devices, tokens)
 	}
-	if got := tokenBodies[0]; got["grantType"] != "device_code" || got["deviceCode"] != testDevice {
-		t.Fatalf("first token poll body = %v", got)
+	if len(deviceBodies) != 1 || deviceBodies[0]["deviceLabel"] != "laptop-1" || deviceBodies[0]["platform"] != "linux/amd64" || deviceBodies[0]["cliVersion"] != testVersion {
+		t.Fatalf("device request bodies = %v", deviceBodies)
 	}
-	// The second poll should be at least one poll interval after the first.
+	if len(tokenBodies) != 2 {
+		t.Fatalf("token bodies = %v, want 2 polls", tokenBodies)
+	}
+	for i, got := range tokenBodies {
+		if got["grantType"] != "device_code" || got["deviceCode"] != testDevice {
+			t.Fatalf("token poll %d body = %v", i, got)
+		}
+	}
 	sleeps := h.sleeper.durations()
 	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
 		t.Fatalf("sleeps = %v, want [2s 2s]", sleeps)
 	}
-	for i, userAgent := range userAgents {
-		if userAgent != "jitguard-cli/"+testVersion {
-			t.Fatalf("request %d User-Agent = %q, want jitguard-cli/%s", i, userAgent, testVersion)
+	if len(userAgents) != 3 || len(versionHeaders) != 3 {
+		t.Fatalf("request header counts = %d and %d, want 3 and 3", len(userAgents), len(versionHeaders))
+	}
+	for i := range userAgents {
+		if userAgents[i] != "jitguard-cli/"+testVersion {
+			t.Fatalf("request %d User-Agent = %q, want jitguard-cli/%s", i, userAgents[i], testVersion)
 		}
 		if versionHeaders[i] != testVersion {
 			t.Fatalf("request %d X-JitGuard-CLI-Version = %q, want %s", i, versionHeaders[i], testVersion)
 		}
 	}
+}
 
+func TestLoginStoresCredentialsOnApproval(t *testing.T) {
+	handler, _ := newApprovalHandler(t, 1)
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q stdout=%q", code, h.stderr.String(), h.stdout.String())
+	}
+	creds, saves, present := h.store.snapshot()
+	if !present || saves != 1 {
+		t.Fatalf("store present = %v, saves = %d, want true and 1", present, saves)
+	}
+	want := credstore.Credentials{
+		Endpoint:             h.server.URL + "/api/v1/cli",
+		SessionID:            testSessionID,
+		AccessToken:          testAccess,
+		RefreshToken:         testRefresh,
+		TokenType:            "Bearer",
+		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
+	}
+	if !reflect.DeepEqual(creds, want) {
+		t.Fatalf("stored credentials = %+v, want %+v", creds, want)
+	}
+}
+
+func TestLoginPrintsEnrolmentInstructionAndSuccessWithoutLeakingTokens(t *testing.T) {
+	handler, _ := newApprovalHandler(t, 1)
+	h := newHarness(t, handler)
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q stdout=%q", code, h.stderr.String(), h.stdout.String())
+	}
 	stdout := h.stdout.String()
 	for _, want := range []string{"/jit enroll " + testUserCode, testUserCode, testPhrase, "Logged in"} {
 		if !strings.Contains(stdout, want) {
@@ -289,21 +349,6 @@ func TestLoginApprovalStoresCredentialsAndPrintsInstruction(t *testing.T) {
 	}
 	if h.stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", h.stderr.String())
-	}
-
-	creds, saves, present := h.store.snapshot()
-	if !present || saves != 1 {
-		t.Fatalf("store present = %v, saves = %d, want true and 1", present, saves)
-	}
-	want := credstore.Credentials{
-		SessionID:            testSessionID,
-		AccessToken:          testAccess,
-		RefreshToken:         testRefresh,
-		TokenType:            "Bearer",
-		AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 15, 0, 0, time.UTC),
-	}
-	if !reflect.DeepEqual(creds, want) {
-		t.Fatalf("stored credentials = %+v, want %+v", creds, want)
 	}
 }
 
@@ -644,7 +689,7 @@ func TestLoginKeyringAndFileFallbackStorage(t *testing.T) {
 	t.Run("keyring", func(t *testing.T) {
 		ring := newTestKeyring()
 		h := newHarness(t, handler)
-		h.deps.Store = credstore.NewKeyringStore(ring, credstore.ServiceName, credstore.AccountName)
+		h.deps.Store = credstore.NewKeyringStore(ring, credstore.ServiceName)
 		code := h.run("login", "--endpoint", h.server.URL)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
@@ -661,7 +706,7 @@ func TestLoginKeyringAndFileFallbackStorage(t *testing.T) {
 				t.Fatalf("keyring secret decode: %v", err)
 			}
 		}
-		if stored.SessionID != testSessionID || stored.AccessToken != testAccess || stored.RefreshToken != testRefresh {
+		if stored.Endpoint != h.server.URL+"/api/v1/cli" || stored.SessionID != testSessionID || stored.AccessToken != testAccess || stored.RefreshToken != testRefresh {
 			t.Fatalf("keyring credentials = %+v", stored)
 		}
 	})
