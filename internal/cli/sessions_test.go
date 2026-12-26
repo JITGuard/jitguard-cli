@@ -51,7 +51,7 @@ type fakeSessionsAPI struct {
 	deleteDetail        map[string]string
 
 	tokenForceStatus int
-	tokenForceCode   string
+	tokenForceCode   api.ErrorCode
 	tokenForceDetail string
 
 	deleted            []string
@@ -202,7 +202,7 @@ func (s *fakeSessionsAPI) handler() http.Handler {
 	})
 }
 
-func writeProblemWithHeaders(w http.ResponseWriter, status int, code, detail string, headers map[string]string) {
+func writeProblemWithHeaders(w http.ResponseWriter, status int, code api.ErrorCode, detail string, headers map[string]string) {
 	for key, value := range headers {
 		w.Header().Set(key, value)
 	}
@@ -317,7 +317,7 @@ func TestLogoutWithUnrefreshableSessionIsGraceful(t *testing.T) {
 	cases := []struct {
 		name        string
 		rejectCode  int
-		refreshCode string
+		refreshCode api.ErrorCode
 		detail      string
 	}{
 		{
@@ -965,7 +965,7 @@ func TestDevicesWithUnrefreshableSessionPrintsReloginInstruction(t *testing.T) {
 	cases := []struct {
 		name        string
 		rejectCode  int
-		refreshCode string
+		refreshCode api.ErrorCode
 		detail      string
 	}{
 		{

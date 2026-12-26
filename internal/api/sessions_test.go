@@ -306,7 +306,7 @@ func TestAuthenticatedDoReportsPersistent403AfterRefreshAsForbiddenAPIError(t *t
 func TestAuthenticatedDoMapsRefreshSessionEndingErrorsToErrSessionExpired(t *testing.T) {
 	cases := []struct {
 		name   string
-		code   string
+		code   api.ErrorCode
 		detail string
 	}{
 		{
@@ -382,7 +382,7 @@ func TestAuthenticatedDoSurfacesNonSessionEndingRefreshErrorsAsAPIError(t *testi
 	cases := []struct {
 		name       string
 		status     int
-		code       string
+		code       api.ErrorCode
 		detail     string
 		title      string
 		retryAfter string

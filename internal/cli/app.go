@@ -36,6 +36,12 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
+	// Stdin supplies interactive answers when no Promotion id is given.
+	Stdin io.Reader
+	// IsTTY reports whether interactive prompting is possible.
+	IsTTY func(io.Reader) bool
+	// NewIdempotencyKey mints one fresh key per logical mutating action.
+	NewIdempotencyKey func() (string, error)
 }
 
 func (d Deps) withDefaults() Deps {
@@ -67,6 +73,15 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.Now == nil {
 		d.Now = time.Now
+	}
+	if d.Stdin == nil {
+		d.Stdin = os.Stdin
+	}
+	if d.IsTTY == nil {
+		d.IsTTY = isTerminal
+	}
+	if d.NewIdempotencyKey == nil {
+		d.NewIdempotencyKey = generateIdempotencyKey
 	}
 	return d
 }
@@ -108,6 +123,11 @@ func New(deps Deps) *App {
 	app.register(loginCommand())
 	app.register(logoutCommand())
 	app.register(devicesCommand())
+	app.register(extendCommand())
+	app.register(endCommand())
+	app.register(approvalsCommand())
+	app.register(approveCommand())
+	app.register(denyCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
