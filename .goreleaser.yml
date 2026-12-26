@@ -1,0 +1,62 @@
+# GoReleaser builds and signs the CLI archives; semantic-release owns releases and notes.
+version: 2
+
+project_name: jitguard
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: jitguard
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    binary: jitguard
+
+archives:
+  - formats:
+      - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+signs:
+  - artifacts: checksum
+    args:
+      - "--batch"
+      - "--pinentry-mode"
+      - "loopback"
+      # The passphrase is read from a file in the runner, never an argument or environment variable.
+      - "--passphrase-file"
+      - "{{ .Env.GPG_PASSPHRASE_FILE }}"
+      - "--local-user"
+      - "{{ .Env.GPG_FINGERPRINT }}"
+      - "--output"
+      - "${signature}"
+      - "--detach-sign"
+      - "${artifact}"
+
+release:
+  # semantic-release creates and publishes the GitHub Release; keep draft so manual runs cannot publish.
+  draft: true
+
+# semantic-release owns the release notes.
+changelog:
+  disable: true

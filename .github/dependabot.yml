@@ -1,0 +1,57 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: daily
+    groups:
+      go:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: daily
+    groups:
+      semantic-release:
+        patterns:
+          - "semantic-release"
+          - "@semantic-release/*"
+        update-types:
+          - "minor"
+          - "patch"
+      release:
+        patterns:
+          - "conventional-changelog-*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    groups:
+      actions:
+        patterns:
+          - "actions/*"
+        update-types:
+          - "minor"
+          - "patch"
+      aws-actions:
+        patterns:
+          - "aws-actions/*"
+        update-types:
+          - "minor"
+          - "patch"
+      release:
+        patterns:
+          - "goreleaser/*"
+          - "amannn/*"
+        update-types:
+          - "minor"
+          - "patch"
