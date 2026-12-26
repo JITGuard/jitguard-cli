@@ -53,15 +53,6 @@
             "path": "dist/*_SHA256SUMS"
           },
           {
-            "path": "dist/*_SHA256SUMS.sig"
-          },
-          {
-            "path": "dist/jitguard-cli-signing-key.asc"
-          },
-          {
-            "path": "dist/jitguard.rb"
-          },
-          {
             "path": "scripts/install.sh"
           },
           {

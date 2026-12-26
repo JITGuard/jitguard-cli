@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Installs the jitguard CLI from a GitHub Release after verifying the release
-checksum signature (GPG) and the archive checksum.
+Installs the jitguard CLI from a GitHub Release after verifying the archive
+checksum.
 
 .DESCRIPTION
 Detects the OS and architecture, downloads the matching release archive,
-verifies the GPG signature on SHA256SUMS with the published release signing key,
-verifies the archive SHA-256 checksum, installs jitguard and adds it to PATH.
-Works on Windows PowerShell 5.1+ and PowerShell 7 on Windows, macOS and Linux.
+verifies the archive SHA-256 checksum against SHA256SUMS, installs jitguard and
+adds it to PATH. Works on Windows PowerShell 5.1+ and PowerShell 7 on Windows,
+macOS and Linux.
 
 .PARAMETER Version
 Release tag or version to install (default: latest).
@@ -19,9 +19,6 @@ $HOME/.local/bin elsewhere).
 
 .PARAMETER BaseUrl
 Release base URL override.
-
-.PARAMETER SigningFingerprint
-Optional expected GPG signing key fingerprint.
 
 .PARAMETER NoPathUpdate
 Do not modify PATH.
@@ -34,7 +31,6 @@ param(
   [string]$Version = '',
   [string]$InstallDir = '',
   [string]$BaseUrl = '',
-  [string]$SigningFingerprint = '',
   [switch]$NoPathUpdate,
   [switch]$Help
 )
@@ -42,7 +38,6 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$script:signingKeyAsset = 'jitguard-cli-signing-key.asc'
 $script:archiveTemplate = 'jitguard_${version}_${os}_${arch}.zip'
 $script:checksumTemplate = 'jitguard_${version}_SHA256SUMS'
 $script:versionPattern = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$'
@@ -51,21 +46,18 @@ $script:defaultBaseUrl = 'https://github.com/JITGuard/jitguard-cli/releases'
 function Show-Usage {
   @'
 Usage: install.ps1 [-Version <version>] [-InstallDir <directory>] [-BaseUrl <url>]
-                   [-SigningFingerprint <fingerprint>] [-NoPathUpdate]
+                   [-NoPathUpdate]
 
 Downloads the matching jitguard release archive from GitHub Releases, verifies
-the GPG signature on SHA256SUMS with the published release signing key, verifies
-the archive SHA-256 checksum, installs jitguard and updates PATH.
+its SHA-256 checksum against SHA256SUMS, installs jitguard and updates PATH.
 
 Environment:
-  JITGUARD_INSTALL_VERSION             Default version to install
-  JITGUARD_INSTALL_DIR                 Default installation directory
-  JITGUARD_INSTALL_NO_PATH_UPDATE=1    Do not modify PATH
-  JITGUARD_INSTALL_SIGNING_FINGERPRINT Optional expected GPG fingerprint
-  JITGUARD_INSTALL_BASE_URL            Release base URL override
+  JITGUARD_VERSION                    Default version to install
+  JITGUARD_INSTALL_DIR                Default installation directory
+  JITGUARD_INSTALL_NO_PATH_UPDATE=1   Do not modify PATH
+  JITGUARD_INSTALL_BASE_URL           Release base URL override
 
-Requirements: PowerShell 5.1+, GnuPG (gpg) on PATH, and internet access to
-GitHub Releases.
+Requirements: PowerShell 5.1+ and internet access to GitHub Releases.
 '@ | Write-Host
 }
 
@@ -75,25 +67,10 @@ if ($Help) {
 }
 
 $script:tempDir = $null
-$script:gnupgHome = $null
-$script:oldGnuPgHome = $null
-$script:oldGnuPgHomeSet = $false
 
 function Invoke-Cleanup {
-  if ($script:gnupgHome -and (Get-Command gpgconf -ErrorAction SilentlyContinue)) {
-    try {
-      & gpgconf --homedir $script:gnupgHome --kill all *> $null
-    } catch {
-      # Best-effort agent cleanup.
-    }
-  }
   if ($script:tempDir -and (Test-Path -LiteralPath $script:tempDir)) {
     Remove-Item -LiteralPath $script:tempDir -Recurse -Force -ErrorAction SilentlyContinue
-  }
-  if ($script:oldGnuPgHomeSet) {
-    $env:GNUPGHOME = $script:oldGnuPgHome
-  } else {
-    Remove-Item Env:GNUPGHOME -ErrorAction SilentlyContinue
   }
 }
 
@@ -339,71 +316,9 @@ function Get-ReleaseAssets {
     $binaryName = 'jitguard.exe'
   }
   return [pscustomobject]@{
-    ArchiveFile   = $archiveFile
-    ChecksumFile  = $checksumFile
-    SignatureFile = "${checksumFile}.sig"
-    PublicKeyFile = $script:signingKeyAsset
-    BinaryName    = $binaryName
-  }
-}
-
-function Test-ChecksumSignature {
-  param(
-    [Parameter(Mandatory = $true)][string]$SignaturePath,
-    [Parameter(Mandatory = $true)][string]$ChecksumPath,
-    [Parameter(Mandatory = $true)][string]$ChecksumFile,
-    [Parameter(Mandatory = $true)][string]$PublicKeyPath,
-    [Parameter(Mandatory = $true)][string]$PublicKeyFile,
-    [string]$ExpectedFingerprint
-  )
-  $importErrorFile = Join-Path $script:tempDir 'gpg.import.stderr'
-  Invoke-NativeContinue { & gpg --batch --quiet --import $PublicKeyPath 1> $null 2> $importErrorFile }
-  if ($LASTEXITCODE -ne 0) {
-    $importError = ''
-    if (Test-Path -LiteralPath $importErrorFile) {
-      $importError = Get-Content -LiteralPath $importErrorFile -Raw
-    }
-    throw "failed to import the release signing key from ${PublicKeyFile}: $($importError.Trim())"
-  }
-
-  $statusFile = Join-Path $script:tempDir 'gpg.status'
-  $errorFile = Join-Path $script:tempDir 'gpg.stderr'
-  Invoke-NativeContinue { & gpg --batch --quiet --status-fd 1 --verify $SignaturePath $ChecksumPath 1> $statusFile 2> $errorFile }
-  $verifyExit = $LASTEXITCODE
-  $status = ''
-  if (Test-Path -LiteralPath $statusFile) {
-    $status = Get-Content -LiteralPath $statusFile -Raw
-    if ($null -eq $status) { $status = '' }
-  }
-  if ($verifyExit -ne 0 -or $status -notmatch '(?m)^\[GNUPG:\] VALIDSIG ') {
-    $gpgError = ''
-    if (Test-Path -LiteralPath $errorFile) {
-      $gpgError = Get-Content -LiteralPath $errorFile -Raw
-    }
-    if ($gpgError) {
-      [Console]::Error.WriteLine($gpgError.TrimEnd())
-    }
-    throw "GPG signature verification failed for ${ChecksumFile}"
-  }
-  $validMatches = [regex]::Matches($status, '(?m)^\[GNUPG:\] VALIDSIG (\S+)(.*)$')
-  if ($validMatches.Count -ne 1) {
-    throw "expected exactly one valid GPG signature for ${ChecksumFile}, found $($validMatches.Count)"
-  }
-  $validMatch = $validMatches[0]
-  $validFingerprint = $validMatch.Groups[1].Value.ToUpperInvariant()
-  $validTokens = ($validMatch.Groups[0].Value -split '\s+')
-  $primaryFingerprint = $validTokens[$validTokens.Length - 1].ToUpperInvariant()
-  if (-not [string]::IsNullOrWhiteSpace($ExpectedFingerprint)) {
-    $expected = ($ExpectedFingerprint -replace '\s', '').ToUpperInvariant()
-    if ($expected.StartsWith('0X')) {
-      $expected = $expected.Substring(2)
-    }
-    if ([string]::IsNullOrWhiteSpace($expected)) {
-      throw 'expected signing fingerprint is empty'
-    }
-    if ($validFingerprint -ne $expected -and $primaryFingerprint -ne $expected) {
-      throw "signing key fingerprint mismatch: expected ${expected}, got ${validFingerprint}"
-    }
+    ArchiveFile  = $archiveFile
+    ChecksumFile = $checksumFile
+    BinaryName   = $binaryName
   }
 }
 
@@ -467,7 +382,7 @@ function Install-ReleaseBinary {
     Invoke-NativeContinue { & chmod 0755 $stagedPath }
     if ($LASTEXITCODE -ne 0) {
       Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
-      throw "failed to make staged jitguard executable"
+      throw 'failed to make staged jitguard executable'
     }
   }
   Move-Item -LiteralPath $stagedPath -Destination $installedPath -Force
@@ -597,10 +512,7 @@ function Update-UnixPath {
 
 function Invoke-Installer {
   if ([string]::IsNullOrWhiteSpace($Version)) {
-    $Version = [Environment]::GetEnvironmentVariable('JITGUARD_INSTALL_VERSION')
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-      $Version = [Environment]::GetEnvironmentVariable('JITGUARD_VERSION')
-    }
+    $Version = [Environment]::GetEnvironmentVariable('JITGUARD_VERSION')
   }
   if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = [Environment]::GetEnvironmentVariable('JITGUARD_INSTALL_DIR')
@@ -611,14 +523,8 @@ function Invoke-Installer {
   if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $BaseUrl = $script:defaultBaseUrl
   }
-  if ([string]::IsNullOrWhiteSpace($SigningFingerprint)) {
-    $SigningFingerprint = [Environment]::GetEnvironmentVariable('JITGUARD_INSTALL_SIGNING_FINGERPRINT')
-  }
   $BaseUrl = $BaseUrl.Trim().TrimEnd('/')
 
-  if (-not (Get-Command gpg -ErrorAction SilentlyContinue)) {
-    throw "required command 'gpg' not found; install GnuPG (Gpg4win on Windows) and retry"
-  }
   if (-not (Get-Command Expand-Archive -ErrorAction SilentlyContinue)) {
     throw "required PowerShell command 'Expand-Archive' not found"
   }
@@ -659,25 +565,12 @@ function Invoke-Installer {
   $assets = Get-ReleaseAssets -Version $Version -Os $Os -Arch $Arch
   $script:tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("jitguard-install-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $script:tempDir -Force | Out-Null
-  $script:gnupgHome = Join-Path $script:tempDir 'gnupg'
-  New-Item -ItemType Directory -Path $script:gnupgHome -Force | Out-Null
-  if (Test-Path Env:GNUPGHOME) {
-    $script:oldGnuPgHome = $env:GNUPGHOME
-    $script:oldGnuPgHomeSet = $true
-  }
-  $env:GNUPGHOME = $script:gnupgHome
 
   $releaseUrl = "${BaseUrl}/download/${tag}"
   $checksumPath = Join-Path $script:tempDir $assets.ChecksumFile
-  $signaturePath = Join-Path $script:tempDir $assets.SignatureFile
-  $publicKeyPath = Join-Path $script:tempDir $assets.PublicKeyFile
   $archivePath = Join-Path $script:tempDir $assets.ArchiveFile
 
   Get-ReleaseFile -Uri "${releaseUrl}/$($assets.ChecksumFile)" -OutFile $checksumPath
-  Get-ReleaseFile -Uri "${releaseUrl}/$($assets.SignatureFile)" -OutFile $signaturePath
-  Get-ReleaseFile -Uri "${releaseUrl}/$($assets.PublicKeyFile)" -OutFile $publicKeyPath
-  Test-ChecksumSignature -SignaturePath $signaturePath -ChecksumPath $checksumPath -ChecksumFile $assets.ChecksumFile -PublicKeyPath $publicKeyPath -PublicKeyFile $assets.PublicKeyFile -ExpectedFingerprint $SigningFingerprint
-
   Get-ReleaseFile -Uri "${releaseUrl}/$($assets.ArchiveFile)" -OutFile $archivePath
   Test-ArchiveChecksum -ChecksumPath $checksumPath -ChecksumFile $assets.ChecksumFile -ArchivePath $archivePath -ArchiveFile $assets.ArchiveFile
   $installedPath = Install-ReleaseBinary -ArchivePath $archivePath -ArchiveFile $assets.ArchiveFile -BinaryName $assets.BinaryName -InstallDir $InstallDir -Os $Os

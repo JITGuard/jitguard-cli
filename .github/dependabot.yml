@@ -42,12 +42,6 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      aws-actions:
-        patterns:
-          - "aws-actions/*"
-        update-types:
-          - "minor"
-          - "patch"
       release:
         patterns:
           - "goreleaser/*"

@@ -25,24 +25,21 @@ import (
 )
 
 const (
-	installerFixtureVersion    = "1.2.3"
-	installerFixtureTag        = "v1.2.3"
-	installerFixturePassphrase = "test-passphrase"
-	installerContainerImage    = "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
+	installerFixtureVersion = "1.2.3"
+	installerFixtureTag     = "v1.2.3"
+	installerContainerImage = "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09"
 )
 
 type installerFixture struct {
-	t           *testing.T
-	spec        release.Manifest
-	version     string
-	tag         string
-	platform    release.Platform
-	gnupgHome   string
-	fingerprint string
-	files       map[string][]byte
-	mu          sync.Mutex
-	server      *httptest.Server
-	baseURL     string
+	t        *testing.T
+	spec     release.Manifest
+	version  string
+	tag      string
+	platform release.Platform
+	files    map[string][]byte
+	mu       sync.Mutex
+	server   *httptest.Server
+	baseURL  string
 }
 
 func (f *installerFixture) archiveFile() string {
@@ -51,14 +48,6 @@ func (f *installerFixture) archiveFile() string {
 
 func (f *installerFixture) checksumFile() string {
 	return f.spec.ChecksumName(f.version)
-}
-
-func (f *installerFixture) signatureFile() string {
-	return f.spec.SignatureName(f.version)
-}
-
-func (f *installerFixture) publicKeyFile() string {
-	return f.spec.SigningKeyAsset
 }
 
 func (f *installerFixture) binaryName() string {
@@ -150,22 +139,8 @@ func zipReleaseFixture(t *testing.T, binaryName string, binary []byte) []byte {
 	return buf.Bytes()
 }
 
-func runFixtureGPG(t *testing.T, gnupgHome string, args ...string) []byte {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "gpg", args...)
-	cmd.Env = installerEnv(map[string]string{"GNUPGHOME": gnupgHome})
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("gpg %v failed: %v\n%s", args, err, output)
-	}
-	return output
-}
-
 func newInstallerFixture(t *testing.T) *installerFixture {
 	t.Helper()
-	if _, err := exec.LookPath("gpg"); err != nil {
-		t.Skip("gpg not available")
-	}
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		t.Skipf("unsupported test architecture %s", runtime.GOARCH)
 	}
@@ -173,39 +148,15 @@ func newInstallerFixture(t *testing.T) *installerFixture {
 		t.Skipf("unsupported test OS %s", runtime.GOOS)
 	}
 
-	gnupgHome := filepath.Join(t.TempDir(), "gnupg")
-	if err := os.MkdirAll(gnupgHome, 0o700); err != nil {
-		t.Fatalf("mkdir gnupg home: %v", err)
-	}
-	runFixtureGPG(t, gnupgHome,
-		"--batch", "--no-tty", "--pinentry-mode", "loopback", "--passphrase", installerFixturePassphrase,
-		"--quick-generate-key", "JITGuard Test Signing <test@jitguard.local>", "ed25519", "sign", "1d",
-	)
-	listing := runFixtureGPG(t, gnupgHome, "--batch", "--with-colons", "--list-secret-keys")
-	fingerprint := ""
-	for _, line := range strings.Split(string(listing), "\n") {
-		fields := strings.Split(line, ":")
-		if len(fields) > 9 && fields[0] == "fpr" {
-			fingerprint = fields[9]
-			break
-		}
-	}
-	if fingerprint == "" {
-		t.Fatal("could not determine test GPG fingerprint")
-	}
-	publicKey := runFixtureGPG(t, gnupgHome, "--batch", "--armor", "--export", fingerprint)
-
 	spec := release.Spec()
 	platform := release.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH}
 	fixture := &installerFixture{
-		t:           t,
-		spec:        spec,
-		version:     installerFixtureVersion,
-		tag:         installerFixtureTag,
-		platform:    platform,
-		gnupgHome:   gnupgHome,
-		fingerprint: fingerprint,
-		files:       map[string][]byte{},
+		t:        t,
+		spec:     spec,
+		version:  installerFixtureVersion,
+		tag:      installerFixtureTag,
+		platform: platform,
+		files:    map[string][]byte{},
 	}
 	binary := buildFixtureBinary(t, runtime.GOOS, runtime.GOARCH, installerFixtureVersion)
 	archive := zipReleaseFixture(t, fixture.binaryName(), binary)
@@ -213,21 +164,18 @@ func newInstallerFixture(t *testing.T) *installerFixture {
 	checksums := fmt.Sprintf("%s  %s\n%s  jitguard_%s_freebsd_amd64.zip\n",
 		hex.EncodeToString(digest[:]), fixture.archiveFile(), strings.Repeat("0", 64), fixture.version)
 	fixture.files[fixture.archiveFile()] = archive
-	fixture.files[fixture.publicKeyFile()] = publicKey
-	fixture.setChecksumsAndSign(t, []byte(checksums))
+	fixture.setChecksums([]byte(checksums))
 	return fixture
 }
 
 func (f *installerFixture) clone() *installerFixture {
 	copyFixture := &installerFixture{
-		t:           f.t,
-		spec:        f.spec,
-		version:     f.version,
-		tag:         f.tag,
-		platform:    f.platform,
-		gnupgHome:   f.gnupgHome,
-		fingerprint: f.fingerprint,
-		files:       make(map[string][]byte, len(f.files)),
+		t:        f.t,
+		spec:     f.spec,
+		version:  f.version,
+		tag:      f.tag,
+		platform: f.platform,
+		files:    make(map[string][]byte, len(f.files)),
 	}
 	for name, data := range f.files {
 		copyFixture.files[name] = append([]byte(nil), data...)
@@ -235,26 +183,10 @@ func (f *installerFixture) clone() *installerFixture {
 	return copyFixture
 }
 
-func (f *installerFixture) setChecksumsAndSign(t *testing.T, content []byte) {
-	t.Helper()
-	tempDir := t.TempDir()
-	checksumPath := filepath.Join(tempDir, f.checksumFile())
-	if err := os.WriteFile(checksumPath, content, 0o600); err != nil {
-		t.Fatalf("write checksum fixture: %v", err)
-	}
-	signaturePath := filepath.Join(tempDir, f.signatureFile())
-	runFixtureGPG(t, f.gnupgHome,
-		"--batch", "--no-tty", "--yes", "--pinentry-mode", "loopback", "--passphrase", installerFixturePassphrase,
-		"--local-user", f.fingerprint, "--detach-sign", "--output", signaturePath, checksumPath,
-	)
-	signature, err := os.ReadFile(signaturePath)
-	if err != nil {
-		t.Fatalf("read signature fixture: %v", err)
-	}
+func (f *installerFixture) setChecksums(content []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[f.checksumFile()] = append([]byte(nil), content...)
-	f.files[f.signatureFile()] = signature
 }
 
 func (f *installerFixture) setFile(name string, data []byte) {
@@ -347,17 +279,14 @@ func scriptPath(t *testing.T, name string) string {
 
 func installerScriptEnv(baseURL, homeDir, installDir string, extra map[string]string) map[string]string {
 	env := map[string]string{
-		"HOME":                                 homeDir,
-		"SHELL":                                "/bin/bash",
-		"XDG_BIN_HOME":                         "",
-		"JITGUARD_INSTALL_BASE_URL":            baseURL,
-		"JITGUARD_INSTALL_DIR":                 installDir,
-		"JITGUARD_INSTALL_VERSION":             "",
-		"JITGUARD_VERSION":                     "",
-		"JITGUARD_INSTALL_OS":                  "",
-		"JITGUARD_INSTALL_ARCH":                "",
-		"JITGUARD_INSTALL_SIGNING_FINGERPRINT": "",
-		"JITGUARD_INSTALL_NO_PATH_UPDATE":      "1",
+		"HOME":                            homeDir,
+		"SHELL":                           "/bin/bash",
+		"JITGUARD_INSTALL_BASE_URL":       baseURL,
+		"JITGUARD_INSTALL_DIR":            installDir,
+		"JITGUARD_VERSION":                "",
+		"JITGUARD_INSTALL_OS":             "",
+		"JITGUARD_INSTALL_ARCH":           "",
+		"JITGUARD_INSTALL_NO_PATH_UPDATE": "1",
 	}
 	for key, value := range extra {
 		env[key] = value
@@ -368,7 +297,7 @@ func installerScriptEnv(baseURL, homeDir, installDir string, extra map[string]st
 func runBashInstaller(t *testing.T, baseURL, homeDir, installDir string, extra map[string]string, args ...string) (int, string, string) {
 	t.Helper()
 	script := scriptPath(t, "install.sh")
-	return runProcess(t, "bash", installerScriptEnv(baseURL, homeDir, installDir, extra), append([]string{script}, args...)...)
+	return runProcess(t, "sh", installerScriptEnv(baseURL, homeDir, installDir, extra), append([]string{script}, args...)...)
 }
 
 func requireBashInstallerTools(t *testing.T) {
@@ -376,7 +305,7 @@ func requireBashInstallerTools(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("bash installer targets macOS and Linux; PowerShell installer is exercised on Windows")
 	}
-	for _, command := range []string{"bash", "curl", "unzip", "gpg"} {
+	for _, command := range []string{"sh", "curl", "unzip"} {
 		if _, err := exec.LookPath(command); err != nil {
 			t.Skipf("%s not available", command)
 		}
@@ -446,16 +375,29 @@ func assertProfileAddsDir(t *testing.T, homeDir, profileRelative, installDir str
 	}
 }
 
+func archiveChecksumLine(t *testing.T, f *installerFixture) string {
+	t.Helper()
+	data, ok := f.getFile(f.checksumFile())
+	if !ok {
+		t.Fatal("checksum fixture missing")
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.Contains(line, "  "+f.archiveFile()) {
+			return line
+		}
+	}
+	t.Fatal("checksum fixture has no archive entry")
+	return ""
+}
+
 func installerFailureCases() []struct {
 	name   string
 	mutate func(t *testing.T, f *installerFixture)
-	env    func(f *installerFixture) map[string]string
 	want   string
 } {
 	return []struct {
 		name   string
 		mutate func(t *testing.T, f *installerFixture)
-		env    func(f *installerFixture) map[string]string
 		want   string
 	}{
 		{
@@ -470,38 +412,31 @@ func installerFailureCases() []struct {
 			want: "checksum mismatch",
 		},
 		{
-			name: "tampered checksums",
+			name: "tampered checksum digest",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.checksumFile())
-				if !ok {
-					t.Fatal("checksum fixture missing")
-				}
-				f.setFile(f.checksumFile(), append(data, []byte("tampered\n")...))
+				line := archiveChecksumLine(t, f)
+				data, _ := f.getFile(f.checksumFile())
+				fields := strings.Fields(line)
+				updated := strings.Replace(string(data), line, strings.Repeat("0", 64)+"  "+fields[1], 1)
+				f.setChecksums([]byte(updated))
 			},
-			want: "GPG signature verification failed",
+			want: "checksum mismatch",
 		},
 		{
-			name: "tampered signature",
+			name: "invalid checksum digest",
 			mutate: func(t *testing.T, f *installerFixture) {
-				data, ok := f.getFile(f.signatureFile())
-				if !ok || len(data) < 4 {
-					t.Fatal("signature fixture missing")
-				}
-				f.setFile(f.signatureFile(), data[:len(data)-4])
+				line := archiveChecksumLine(t, f)
+				data, _ := f.getFile(f.checksumFile())
+				fields := strings.Fields(line)
+				updated := strings.Replace(string(data), line, "not-a-sha256  "+fields[1], 1)
+				f.setChecksums([]byte(updated))
 			},
-			want: "GPG signature verification failed",
+			want: "invalid SHA-256 digest",
 		},
 		{
-			name: "wrong pinned signing fingerprint",
-			env: func(f *installerFixture) map[string]string {
-				return map[string]string{"JITGUARD_INSTALL_SIGNING_FINGERPRINT": strings.Repeat("A", 40)}
-			},
-			want: "fingerprint mismatch",
-		},
-		{
-			name: "missing public key asset",
+			name: "missing checksum asset",
 			mutate: func(t *testing.T, f *installerFixture) {
-				f.removeFile(f.publicKeyFile())
+				f.removeFile(f.checksumFile())
 			},
 			want: "failed to download",
 		},
@@ -519,7 +454,16 @@ func installerFailureCases() []struct {
 					}
 					kept = append(kept, line)
 				}
-				f.setChecksumsAndSign(t, []byte(strings.Join(kept, "\n")+"\n"))
+				f.setChecksums([]byte(strings.Join(kept, "\n") + "\n"))
+			},
+			want: "checksum entry",
+		},
+		{
+			name: "duplicate checksum entry",
+			mutate: func(t *testing.T, f *installerFixture) {
+				line := archiveChecksumLine(t, f)
+				data, _ := f.getFile(f.checksumFile())
+				f.setChecksums([]byte(string(data) + line + "\n"))
 			},
 			want: "checksum entry",
 		},
@@ -660,12 +604,7 @@ func TestInstallerBashFailsClosedOnVerificationErrors(t *testing.T) {
 				tc.mutate(t, f)
 			}
 			installDir := filepath.Join(t.TempDir(), "bin")
-			extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
-			if tc.env != nil {
-				for key, value := range tc.env(f) {
-					extra[key] = value
-				}
-			}
+			extra := map[string]string{"JITGUARD_VERSION": f.tag}
 			code, stdout, stderr := runBashInstaller(t, f.baseURL, t.TempDir(), installDir, extra)
 			if code == 0 {
 				t.Fatalf("install.sh succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
@@ -703,7 +642,7 @@ func TestInstallerBashRejectsUnsupportedPlatform(t *testing.T) {
 func TestInstallerBashRejectsInvalidVersion(t *testing.T) {
 	requireBashInstallerTools(t)
 	installDir := filepath.Join(t.TempDir(), "bin")
-	env := map[string]string{"JITGUARD_INSTALL_VERSION": "../escape"}
+	env := map[string]string{"JITGUARD_VERSION": "../escape"}
 	code, stdout, stderr := runBashInstaller(t, "http://127.0.0.1:9", t.TempDir(), installDir, env)
 	if code == 0 || !strings.Contains(stderr, "invalid release version") {
 		t.Fatalf("exit=%d stdout=%q stderr=%q, want invalid version failure", code, stdout, stderr)
@@ -730,10 +669,10 @@ func TestInstallerBashInFreshContainer(t *testing.T) {
 		"--volume", script+":/install.sh:ro",
 		"--env", "JITGUARD_INSTALL_BASE_URL="+f.baseURL,
 		"--env", "JITGUARD_INSTALL_NO_PATH_UPDATE=1",
-		"--env", "JITGUARD_INSTALL_VERSION="+f.tag,
+		"--env", "JITGUARD_VERSION="+f.tag,
 		installerContainerImage,
-		"bash", "-euxo", "pipefail", "-c",
-		"apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg unzip >/dev/null && bash /install.sh --dir /tmp/jitguard-bin >&2 && /tmp/jitguard-bin/jitguard version --json",
+		"sh", "-eux", "-c",
+		"apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl unzip >/dev/null && sh /install.sh --dir /tmp/jitguard-bin >&2 && /tmp/jitguard-bin/jitguard version --json",
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -766,13 +705,6 @@ func lookupPowerShell(t *testing.T) string {
 	}
 	t.Skip("PowerShell not available")
 	return ""
-}
-
-func requireGPGBinary(t *testing.T) {
-	t.Helper()
-	if _, err := exec.LookPath("gpg"); err != nil {
-		t.Skip("gpg not available")
-	}
 }
 
 func runPowerShellInstaller(t *testing.T, pwsh, baseURL, homeDir, installDir string, extraArgs []string, extraEnv map[string]string) (int, string, string) {
@@ -891,7 +823,6 @@ func TestInstallerPowerShellNoPathUpdateLeavesProfilesUntouched(t *testing.T) {
 
 func TestInstallerPowerShellRejectsUnsafeInstallDir(t *testing.T) {
 	pwsh := lookupPowerShell(t)
-	requireGPGBinary(t)
 	cases := map[string]string{
 		"double quote": `bin"quote`,
 		"newline":      "bin\nline",
@@ -932,12 +863,7 @@ func TestInstallerPowerShellFailsClosedOnVerificationErrors(t *testing.T) {
 				tc.mutate(t, f)
 			}
 			installDir := filepath.Join(t.TempDir(), "bin")
-			extra := map[string]string{"JITGUARD_INSTALL_VERSION": f.tag}
-			if tc.env != nil {
-				for key, value := range tc.env(f) {
-					extra[key] = value
-				}
-			}
+			extra := map[string]string{"JITGUARD_VERSION": f.tag}
 			code, stdout, stderr := runPowerShellInstaller(t, pwsh, f.baseURL, t.TempDir(), installDir, []string{"-Version", f.tag, "-NoPathUpdate"}, extra)
 			if code == 0 {
 				t.Fatalf("install.ps1 succeeded, want failure; stdout=%q stderr=%q", stdout, stderr)
@@ -952,7 +878,6 @@ func TestInstallerPowerShellFailsClosedOnVerificationErrors(t *testing.T) {
 
 func TestInstallerPowerShellRejectsUnsupportedPlatform(t *testing.T) {
 	pwsh := lookupPowerShell(t)
-	requireGPGBinary(t)
 	cases := []struct {
 		name string
 		env  map[string]string
@@ -975,7 +900,6 @@ func TestInstallerPowerShellRejectsUnsupportedPlatform(t *testing.T) {
 
 func TestInstallerPowerShellRejectsInvalidVersion(t *testing.T) {
 	pwsh := lookupPowerShell(t)
-	requireGPGBinary(t)
 	installDir := filepath.Join(t.TempDir(), "bin")
 	code, stdout, stderr := runPowerShellInstaller(t, pwsh, "http://127.0.0.1:9", t.TempDir(), installDir, []string{"-Version", "../escape", "-NoPathUpdate"}, nil)
 	if code == 0 || !strings.Contains(stderr, "invalid release version") {

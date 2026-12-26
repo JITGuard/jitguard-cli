@@ -14,9 +14,8 @@ var manifestJSON []byte
 
 // Platform identifies one release target.
 type Platform struct {
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
-	Homebrew bool   `json:"homebrew"`
+	OS   string `json:"os"`
+	Arch string `json:"arch"`
 }
 
 // String returns the os_arch platform suffix used in archive names.
@@ -30,8 +29,6 @@ type Manifest struct {
 	Project          string     `json:"project"`
 	Binary           string     `json:"binary"`
 	DownloadBaseURL  string     `json:"downloadBaseUrl"`
-	SigningKeyAsset  string     `json:"signingKeyAsset"`
-	FormulaAsset     string     `json:"formulaAsset"`
 	ArchiveTemplate  string     `json:"archiveTemplate"`
 	ChecksumTemplate string     `json:"checksumTemplate"`
 	VersionPattern   string     `json:"versionPattern"`
@@ -46,8 +43,8 @@ func mustParse() Manifest {
 		panic(fmt.Sprintf("parse release manifest: %v", err))
 	}
 	if manifest.Repository == "" || manifest.Project == "" || manifest.Binary == "" ||
-		manifest.DownloadBaseURL == "" || manifest.SigningKeyAsset == "" || manifest.FormulaAsset == "" ||
-		manifest.ArchiveTemplate == "" || manifest.ChecksumTemplate == "" || manifest.VersionPattern == "" ||
+		manifest.DownloadBaseURL == "" || manifest.ArchiveTemplate == "" ||
+		manifest.ChecksumTemplate == "" || manifest.VersionPattern == "" ||
 		len(manifest.Platforms) == 0 {
 		panic("release manifest is missing required fields")
 	}
@@ -62,17 +59,6 @@ func Spec() Manifest {
 	manifest := current
 	manifest.Platforms = append([]Platform(nil), current.Platforms...)
 	return manifest
-}
-
-// HomebrewPlatforms returns the macOS and Linux targets published through Homebrew.
-func (m Manifest) HomebrewPlatforms() []Platform {
-	platforms := make([]Platform, 0, len(m.Platforms))
-	for _, p := range m.Platforms {
-		if p.Homebrew {
-			platforms = append(platforms, p)
-		}
-	}
-	return platforms
 }
 
 // ValidateVersion reports whether version matches the semantic release version rule.
@@ -98,11 +84,6 @@ func (m Manifest) ArchiveName(version string, p Platform) string {
 // ChecksumName returns the checksums asset name for a version.
 func (m Manifest) ChecksumName(version string) string {
 	return strings.ReplaceAll(m.ChecksumTemplate, "${version}", version)
-}
-
-// SignatureName returns the detached signature asset name for a version.
-func (m Manifest) SignatureName(version string) string {
-	return m.ChecksumName(version) + ".sig"
 }
 
 func fillTemplate(template, version string, p Platform) string {

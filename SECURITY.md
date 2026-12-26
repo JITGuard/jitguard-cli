@@ -3,7 +3,7 @@
 ## Supported versions
 
 Only the latest published CLI version receives security fixes. Upgrade with
-your package manager or by downloading the latest GitHub Release.
+the installer from the latest GitHub Release or by downloading it directly.
 
 ## Reporting a vulnerability
 

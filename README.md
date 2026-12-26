@@ -7,14 +7,16 @@ the versioned public CLI API at `/api/v1/cli/...` (ADR-0039).
 
 ## Quick start
 
-Install the CLI with Homebrew (macOS and Linux):
+Install `jitguard` on macOS or Linux with the checksum-verified installer from
+GitHub Releases:
 
 ```sh
-brew install JITGuard/tap/jitguard
+curl -fsSL https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-Or download, inspect and run the verified installer for your platform — see
-[Install](#install). Then sign in:
+On Windows, download the `windows_amd64` or `windows_arm64` zip from GitHub
+Releases or use the PowerShell installer described in [Install](#install). Then
+sign in:
 
 ```sh
 jitguard login
@@ -31,103 +33,75 @@ Released versions publish static binaries for macOS, Linux and Windows on
 
 - `jitguard_<version>_<os>_<arch>.zip` — the binary (`jitguard` or `jitguard.exe`)
 - `jitguard_<version>_SHA256SUMS` — SHA-256 checksums for every archive
-- `jitguard_<version>_SHA256SUMS.sig` — detached GPG signature over `SHA256SUMS`
-- `jitguard-cli-signing-key.asc` — the public release signing key
-- `jitguard.rb` — the rendered Homebrew formula for that release
 - `install.sh` and `install.ps1` — the installers described below
 
-Apple notarisation and Windows Authenticode signing are not part of this
-release. The installers verify the release checksum and GPG signature; they do
-not claim OS-level code signing.
-
-### Homebrew (macOS and Linux)
-
-The tap is [`JITGuard/homebrew-tap`](https://github.com/JITGuard/homebrew-tap)
-(short tap name `JITGuard/tap`):
-
-```sh
-brew install JITGuard/tap/jitguard
-# or
-brew tap JITGuard/tap
-brew install jitguard
-```
-
-Upgrade with `brew upgrade jitguard`. The formula installs the released
-`jitguard` binary for macOS or Linux on `amd64` or `arm64`; prereleases on the
-`next` branch are not published to the tap. On Homebrew versions that require
-trusting third-party taps, run `brew trust JITGuard/tap` after tapping and
-before installing.
+Installation is via the checksum-verified bash installer from GitHub Releases.
+Apple notarisation and Windows Authenticode code signing are not part of this
+release; the installers verify the release SHA-256 checksum and do not claim
+OS-level code signing. Release signatures/GPG signing keys, build provenance
+attestations and a Homebrew tap are deferred; no signing key is needed for a
+release.
 
 ### Bash installer (macOS and Linux)
 
-Requires `curl`, `gpg`, `unzip` and `sha256sum` or `shasum`. The installer
-detects the OS and architecture, downloads the matching archive, `SHA256SUMS`,
-the signature and signing key from GitHub Releases, verifies the signature and
-checksum, and only then installs `jitguard`. It installs to
-`$HOME/.local/bin` for normal users or `/usr/local/bin` when run as root
-(override with `--dir` or `JITGUARD_INSTALL_DIR`) and adds that directory to
-the profile for your shell if it is not already on `PATH` (for example
-`~/.zprofile` for zsh, `~/.profile`/`~/.bashrc` for bash, or
-`~/.config/fish/config.fish` for fish) and reports the exact profile it
-updated. Use `--version` to pin a release.
+Requires `curl`, `unzip` and `sha256sum` or `shasum`. The installer detects the
+OS and architecture, downloads the matching archive and `SHA256SUMS` from GitHub
+Releases over HTTPS, verifies the archive's SHA-256 checksum, and only then
+installs `jitguard`. It installs to `$HOME/.local/bin` for normal users or
+`/usr/local/bin` when run as root (override with `--dir` or
+`JITGUARD_INSTALL_DIR`) and adds that directory to the profile for your shell if
+it is not already on `PATH` (for example `~/.zprofile` for zsh,
+`~/.profile`/`~/.bashrc` for bash, or `~/.config/fish/config.fish` for fish) and
+reports the exact profile it updated. Use `--version` or `JITGUARD_VERSION` to
+pin a release.
 
-Do not pipe an unverified script into a shell. Download the installer, inspect
-it, then run it:
+Download the installer, inspect it, then run it:
 
 ```sh
-curl -fsSLo install.sh https://raw.githubusercontent.com/JITGuard/jitguard-cli/v0.1.0/scripts/install.sh
-less install.sh
-bash install.sh --version v0.1.0
+curl -fsSL https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
 You can also download `install.sh` from the GitHub Release page alongside the
-archives. The installer fails closed on any missing asset, signature mismatch,
-fingerprint mismatch (when pinned), or checksum mismatch.
+archives. The installer fails closed on any missing asset, missing or duplicate
+checksum entry, or checksum mismatch.
 
-Environment options: `JITGUARD_INSTALL_VERSION`, `JITGUARD_INSTALL_DIR`,
-`JITGUARD_INSTALL_NO_PATH_UPDATE=1` (do not edit shell profiles),
-`JITGUARD_INSTALL_SIGNING_FINGERPRINT` (pin the expected GPG fingerprint),
-and `JITGUARD_INSTALL_BASE_URL` (mirror/test override).
+Environment options: `JITGUARD_VERSION`, `JITGUARD_INSTALL_DIR`,
+`JITGUARD_INSTALL_NO_PATH_UPDATE=1` (do not edit shell profiles), and
+`JITGUARD_INSTALL_BASE_URL` (mirror/test override).
 
 ### PowerShell installer (Windows)
 
-Requires PowerShell 5.1 or newer and GnuPG (`gpg`) on `PATH` (for example from
-Git for Windows or Gpg4win). The installer detects the OS and architecture,
-downloads the matching archive, `SHA256SUMS`, the signature and signing key,
-verifies the GPG signature and SHA-256 checksum, and only then installs
-`jitguard.exe` to `%LOCALAPPDATA%\JITGuard\bin` and adds that directory to the
-user `PATH` while preserving the registry value kind of existing entries. On
-macOS and Linux it updates the user's shell profile (`~/.zprofile` for zsh and
-`~/.profile`/`~/.bashrc` for bash). Use `-InstallDir` or
-`JITGUARD_INSTALL_DIR` to override the location.
+Requires PowerShell 5.1 or newer. The installer detects the OS and architecture,
+downloads the matching archive and `SHA256SUMS`, verifies the archive's SHA-256
+checksum, and only then installs `jitguard.exe` to `%LOCALAPPDATA%\JITGuard\bin`
+and adds that directory to the user `PATH` while preserving the registry value
+kind of existing entries. On macOS and Linux it updates the user's shell profile
+(`~/.zprofile` for zsh and `~/.profile`/`~/.bashrc` for bash). Use `-InstallDir`
+or `JITGUARD_INSTALL_DIR` to override the location.
 
 Download, inspect, then run:
 
 ```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/JITGuard/jitguard-cli/v0.1.0/scripts/install.ps1 -OutFile install.ps1
+Invoke-WebRequest -Uri https://github.com/JITGuard/jitguard-cli/releases/latest/download/install.ps1 -OutFile install.ps1
 Get-Content .\install.ps1
 pwsh -File .\install.ps1 -Version v0.1.0
 ```
 
-Parameters: `-Version`, `-InstallDir`, `-SigningFingerprint` (pin the expected
-GPG fingerprint), `-BaseUrl` (mirror/test override) and `-NoPathUpdate`.
+Parameters: `-Version`, `-InstallDir`, `-BaseUrl` (mirror/test override) and
+`-NoPathUpdate`.
 
-### Manual download and verification
+### Manual download and verification (Windows zip)
 
-Prefer the installer, or verify a manual download yourself:
+Download `jitguard_<version>_windows_<arch>.zip` and
+`jitguard_<version>_SHA256SUMS` from the GitHub Release page, verify the
+archive's SHA-256 checksum against the `SHA256SUMS` line for that archive, unzip
+`jitguard.exe`, and place it in a directory on your `PATH`.
+
+For macOS and Linux the same manual check works:
 
 ```sh
-gpg --import jitguard-cli-signing-key.asc
-gpg --verify jitguard_0.1.0_SHA256SUMS.sig jitguard_0.1.0_SHA256SUMS
 grep "  jitguard_0.1.0_linux_amd64.zip$" jitguard_0.1.0_SHA256SUMS | sha256sum -c -
 unzip jitguard_0.1.0_linux_amd64.zip jitguard
-```
-
-GitHub also records build provenance attestations for release assets, which
-you can check with the GitHub CLI:
-
-```sh
-gh attestation verify jitguard_0.1.0_linux_amd64.zip --repo JITGuard/jitguard-cli
 ```
 
 ### Build from source
@@ -475,30 +449,28 @@ Flags may appear before or after positional arguments (for example
 Releases run from `.github/workflows/release.yml` on `main` (stable) and `next`
 (prerelease), gated behind the `RELEASES_ENABLED` repository variable.
 semantic-release decides the version from Conventional Commits and creates the
-GitHub Release as a draft; GoReleaser builds static binaries, checksums and
-signs the checksums with the prod-only SSM signing parameter
-`/jitguard/prod/jitguard-cli/gpg-signing-key` via the shared GitHub Actions to
-github-actions to DeploymentRole chain. The first release is pinned to
-`0.1.0` to match the server's default minimum and latest CLI versions.
+GitHub Release; `scripts/publish-release.sh` runs GoReleaser to build static
+binaries for macOS, Linux and Windows on `amd64` and `arm64` plus `SHA256SUMS`.
+The first release is pinned to `0.1.0` to match the server's default minimum
+and latest CLI versions.
 
-The workflow uploads the archives, `SHA256SUMS`, signature, public signing key,
-rendered Homebrew formula and installers, attests build provenance, and — when
-`HOMEBREW_TAP_ENABLED` is set — publishes the formula to
-`JITGuard/homebrew-tap`. After publishing, the `verify-release` job downloads
-those release assets, verifies the signature and archive checksums, and runs
-the released `install.sh` in a fresh pinned Ubuntu container to execute
-`jitguard version --json`. A manual `goreleaser release` must set
-`GORELEASER_CURRENT_TAG` to the semantic-release tag because GoReleaser's own
-tag detection can pick a prerelease when stable and prerelease tags share a
-commit.
+The workflow uploads the archives, `SHA256SUMS` and both installer scripts
+(`install.sh`, `install.ps1`). After publishing, the `verify-release` job
+downloads the release assets, verifies the archive checksums with
+`scripts/verify-release-assets.sh`, and runs the released `install.sh` in a
+fresh pinned Ubuntu container to execute `jitguard version --json`. A manual
+`goreleaser release` must set `GORELEASER_CURRENT_TAG` to the semantic-release
+tag because GoReleaser's own tag detection can pick a prerelease when stable
+and prerelease tags share a commit.
 
-See [docs/RELEASING.md](docs/RELEASING.md) for prerequisites (including
-creating the Homebrew tap repository and token), the server version-pinning
-procedure, and verification commands. CI validates `.releaserc.json`, tests
-the release plugin and installer scripts, runs `goreleaser check`, exercises
-the PowerShell installer on Windows, installs the bash installer in a fresh
-pinned container against a fixture release, exercises the Homebrew formula on
-macOS and Linux, and scans the checked-out tree with gitleaks.
+See [docs/RELEASING.md](docs/RELEASING.md) for the server version-pinning
+procedure and verification commands. Release signatures/GPG signing keys,
+build provenance attestations, a Homebrew tap and OS code-signing/notarisation
+are intentionally deferred; no signing key is required. CI validates
+`.releaserc.json`, tests the release plugin and installer scripts, runs
+`goreleaser check`, exercises the bash installer against a fixture release in a
+fresh pinned container and the PowerShell installer on Windows, and scans the
+checked-out tree with gitleaks.
 
 ## Development
 
@@ -510,4 +482,4 @@ gofmt -l .
 
 CI runs formatting, vet, build, tests and cross-platform snapshot builds for
 `darwin`, `linux` and `windows` on `amd64` and `arm64`, installer tests,
-Homebrew formula installs, release config checks, plus secret scanning.
+release config checks, plus secret scanning.

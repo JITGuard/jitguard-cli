@@ -1,21 +1,16 @@
 name: Release
 
-# semantic-release releases the signed CLI through the prod role chain; see README for the flow.
+# semantic-release releases the CLI; see docs/RELEASING.md for the flow.
 
 on:
   push:
     branches: [main, next]
-  # workflow_dispatch allows starting the first release after the signing key is ready.
   workflow_dispatch:
 
 permissions:
   contents: write
   issues: write
   pull-requests: write
-  # GitHub artifact provenance attestations for the release assets.
-  attestations: write
-  # OIDC: assume the shared github-actions role, then the prod DeploymentRole.
-  id-token: write
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -24,7 +19,6 @@ concurrency:
 jobs:
   release:
     name: Release
-    # Releases stay off until the signing parameter and repository settings are ready.
     if: vars.RELEASES_ENABLED == 'true'
     runs-on: ubuntu-latest
     # Restrict the release environment to release branches; automatic releases need no reviewers.
@@ -48,58 +42,6 @@ jobs:
           node-version: "26"
           cache: npm
 
-      - name: Assume GitHub Actions role
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          role-to-assume: arn:aws:iam::993471332178:role/github-actions
-          aws-region: eu-west-1
-
-      - name: Assume prod deployment role
-        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          role-chaining: true
-          role-skip-session-tagging: true
-          role-to-assume: arn:aws:iam::233084605897:role/DeploymentRole
-          aws-region: eu-west-1
-
-      - name: Load signing key from SSM
-        env:
-          SIGNING_KEY_PARAMETER: /jitguard/prod/jitguard-cli/gpg-signing-key
-        run: |
-          set -euo pipefail
-          umask 077
-
-          raw="$(aws ssm get-parameter \
-            --name "$SIGNING_KEY_PARAMETER" \
-            --with-decryption \
-            --query Parameter.Value \
-            --output text)"
-
-          if [ -z "$raw" ] || [ "$raw" = "placeholder" ]; then
-            echo "::error::$SIGNING_KEY_PARAMETER is not populated. Write the JSON signing secret before releasing."
-            exit 1
-          fi
-
-          key_file="$RUNNER_TEMP/gpg-private-key.asc"
-          pass_file="$RUNNER_TEMP/gpg-passphrase"
-          fpr_file="$RUNNER_TEMP/gpg-fingerprint"
-
-          jq -r '.privateKey' <<<"$raw" > "$key_file"
-          jq -r '.passphrase' <<<"$raw" > "$pass_file"
-          jq -r '.fingerprint' <<<"$raw" | tr -d '[:space:]' > "$fpr_file"
-
-          fingerprint="$(cat "$fpr_file")"
-          if [ -z "$fingerprint" ]; then
-            echo "::error::Signing key JSON is missing .fingerprint"
-            exit 1
-          fi
-
-          gpg --batch --import "$key_file"
-          gpg --batch --with-colons --list-secret-keys "$fingerprint" >/dev/null
-
-          echo "GPG_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
-          echo "GPG_PASSPHRASE_FILE=$pass_file" >> "$GITHUB_ENV"
-
       - name: Install GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -115,41 +57,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
 
-      - name: Attest release artifacts
-        if: hashFiles('dist/*.zip') != ''
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/*.zip
-            dist/jitguard_*_SHA256SUMS
-            dist/jitguard_*_SHA256SUMS.sig
-            dist/jitguard-cli-signing-key.asc
-            dist/jitguard.rb
-            scripts/install.sh
-            scripts/install.ps1
-
-      - name: Publish Homebrew formula
-        if: vars.HOMEBREW_TAP_ENABLED == 'true'
-        env:
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${JITGUARD_RELEASE_TAG:-}" ]; then
-            echo "No release was published; skipping Homebrew tap update."
-            exit 0
-          fi
-          bash scripts/publish-homebrew.sh "${JITGUARD_RELEASE_TAG#v}" dist/jitguard.rb
-
       - name: Record release tag
         id: release_tag
         if: always()
         run: printf 'tag=%s\n' "${JITGUARD_RELEASE_TAG:-}" >> "$GITHUB_OUTPUT"
-
-      - name: Shred signing material
-        if: always()
-        run: |
-          shred -u "$RUNNER_TEMP/gpg-private-key.asc" "$RUNNER_TEMP/gpg-passphrase" "$RUNNER_TEMP/gpg-fingerprint" 2>/dev/null || true
-          gpgconf --kill gpg-agent 2>/dev/null || true
 
   verify-release:
     name: Verify release assets
@@ -171,7 +82,7 @@ jobs:
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
           ls -l release-assets
 
-      - name: Verify signature and checksums
+      - name: Verify release checksums
         env:
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
         run: bash scripts/verify-release-assets.sh "$RELEASE_TAG" release-assets
@@ -185,10 +96,10 @@ jobs:
             -e RELEASE_TAG="$RELEASE_TAG" \
             -v "$PWD/release-assets:/release:ro" \
             ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 \
-            bash -euxo pipefail -c '
+            sh -eux -c '
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg unzip >/dev/null
+              apt-get install -y -qq --no-install-recommends ca-certificates curl unzip >/dev/null
               cp /release/install.sh /tmp/install.sh
-              bash /tmp/install.sh --version "$RELEASE_TAG"
+              sh /tmp/install.sh --version "$RELEASE_TAG"
               jitguard version --json
             '

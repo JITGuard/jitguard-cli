@@ -88,6 +88,9 @@ func TestGoReleaserConfigMatchesReleaseManifest(t *testing.T) {
 	if !strings.Contains(content, "project_name: "+spec.Project) {
 		t.Errorf(".goreleaser.yml does not set project_name to %q", spec.Project)
 	}
+	if !strings.Contains(content, "algorithm: sha256") {
+		t.Errorf(".goreleaser.yml does not configure SHA-256 checksums")
+	}
 
 	wantOS := []string{}
 	wantArch := []string{}
@@ -145,12 +148,9 @@ func TestSemanticReleaseAssetsCoverReleaseManifest(t *testing.T) {
 
 	exampleVersion := "0.1.0"
 	expectedAssets := []string{
-		"dist/" + spec.SigningKeyAsset,
-		"dist/" + spec.FormulaAsset,
 		"scripts/install.sh",
 		"scripts/install.ps1",
 		"dist/" + spec.ChecksumName(exampleVersion),
-		"dist/" + spec.SignatureName(exampleVersion),
 	}
 	for _, platform := range spec.Platforms {
 		expectedAssets = append(expectedAssets, "dist/"+spec.ArchiveName(exampleVersion, platform))
@@ -169,21 +169,19 @@ func TestSemanticReleaseAssetsCoverReleaseManifest(t *testing.T) {
 	}
 }
 
-func TestWorkflowsUseReleaseManifest(t *testing.T) {
-	spec := release.Spec()
+func TestWorkflowsMatchReleaseDistribution(t *testing.T) {
 	releaseWorkflow, err := os.ReadFile(filepath.Join(".github", "workflows", "release.yml"))
 	if err != nil {
 		t.Fatalf("read release.yml: %v", err)
 	}
 	releaseContent := string(releaseWorkflow)
-	for _, asset := range []string{
-		spec.SigningKeyAsset,
-		spec.FormulaAsset,
-		spec.ChecksumName("0.1.0"),
-		spec.SignatureName("0.1.0"),
+	for _, want := range []string{
+		"scripts/verify-release-assets.sh",
+		"install.sh",
+		"npx semantic-release",
 	} {
-		if !strings.Contains(releaseContent, asset) && !strings.Contains(releaseContent, strings.ReplaceAll(asset, "0.1.0", "*")) {
-			t.Errorf("release.yml does not reference release asset %q", asset)
+		if !strings.Contains(releaseContent, want) {
+			t.Errorf("release.yml does not reference %q", want)
 		}
 	}
 

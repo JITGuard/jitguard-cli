@@ -105,7 +105,7 @@ jobs:
       - name: Test release tooling scripts
         run: |
           npm test
-          bash -n scripts/install.sh scripts/publish-release.sh scripts/publish-homebrew.sh scripts/release-common.sh scripts/verify-release-assets.sh
+          bash -n scripts/install.sh scripts/publish-release.sh scripts/release-common.sh scripts/verify-release-assets.sh
 
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -124,68 +124,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Locate GnuPG
-        shell: pwsh
-        run: |
-          function Find-GnuPg {
-            $candidates = @(
-              'C:\Program Files\Git\usr\bin\gpg.exe',
-              'C:\Program Files\GnuPG\bin\gpg.exe',
-              'C:\Program Files (x86)\GnuPG\bin\gpg.exe'
-            )
-            foreach ($candidate in $candidates) {
-              if (-not (Test-Path -LiteralPath $candidate)) { continue }
-              $versionLine = (& $candidate --version 2>$null | Select-Object -First 1)
-              if ($versionLine -match '^gpg \(GnuPG\) (\d+)\.' -and [int]$Matches[1] -ge 2) {
-                return [pscustomobject]@{ Path = $candidate; VersionLine = $versionLine }
-              }
-            }
-            return $null
-          }
-          $gpg = Find-GnuPg
-          if (-not $gpg) {
-            choco install gnupg --version=2.5.21 -y --no-progress --limit-output
-            $gpg = Find-GnuPg
-          }
-          if (-not $gpg) {
-            choco install gpg4win --version=5.1.2 -y --no-progress --limit-output
-            $gpg = Find-GnuPg
-          }
-          if (-not $gpg) { throw 'GnuPG 2 (gpg) not found' }
-          Split-Path $gpg.Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $gpg.Path --version | Select-Object -First 1
-
       - name: Test PowerShell installer
         shell: pwsh
         run: go test . -run TestInstallerPowerShell -count=1 -v
-
-  homebrew-formula:
-    name: Homebrew formula (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Test Homebrew formula install
-        env:
-          JITGUARD_TEST_HOMEBREW: "1"
-        run: |
-          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
-            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-          elif [ -x /opt/homebrew/bin/brew ]; then
-            eval "$(/opt/homebrew/bin/brew shellenv)"
-          elif command -v brew >/dev/null 2>&1; then
-            eval "$(brew shellenv)"
-          fi
-          go test . -run TestHomebrewFormulaInstalls -count=1 -v
 
   installer-container:
     name: Installer (fresh Linux container)

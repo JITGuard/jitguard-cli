@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016
-# Install jitguard from a signed GitHub Release on macOS and Linux.
-set -euo pipefail
+# Install jitguard from a GitHub Release on macOS and Linux.
+set -eu
 
-release_signing_key_asset='jitguard-cli-signing-key.asc'
 release_archive_template='jitguard_${version}_${os}_${arch}.zip'
 release_checksum_template='jitguard_${version}_SHA256SUMS'
 release_version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$'
@@ -18,8 +17,7 @@ usage() {
 Usage: install.sh [--version <version>] [--dir <directory>]
 
 Downloads the matching jitguard release archive from GitHub Releases, verifies
-the GPG signature on SHA256SUMS with the published release signing key, verifies
-the archive SHA-256 checksum, and installs jitguard.
+its SHA-256 checksum against SHA256SUMS, and installs jitguard.
 
 Options:
   --version <version>   Release tag or version to install (default: latest)
@@ -28,13 +26,12 @@ Options:
   -h, --help            Show this help
 
 Environment:
-  JITGUARD_INSTALL_VERSION             Default version to install
-  JITGUARD_INSTALL_DIR                 Default installation directory
-  JITGUARD_INSTALL_NO_PATH_UPDATE=1    Do not update shell profiles
-  JITGUARD_INSTALL_SIGNING_FINGERPRINT Optional expected GPG fingerprint
-  JITGUARD_INSTALL_BASE_URL            Release base URL override
+  JITGUARD_VERSION                    Default version to install
+  JITGUARD_INSTALL_DIR                Default installation directory
+  JITGUARD_INSTALL_NO_PATH_UPDATE=1   Do not update shell profiles
+  JITGUARD_INSTALL_BASE_URL           Release base URL override
 
-Requirements: curl, gpg, unzip, and sha256sum or shasum.
+Requirements: curl, unzip, and sha256sum or shasum.
 EOF
 }
 
@@ -44,25 +41,18 @@ require_command() {
 
 fill_template() {
   local template="$1" version="$2" os="${3:-}" arch="${4:-}"
-  template="${template//'${version}'/$version}"
-  template="${template//'${os}'/$os}"
-  template="${template//'${arch}'/$arch}"
-  printf '%s' "$template"
-}
-
-normalize_fingerprint() {
-  printf '%s' "$1" | tr -d '[:space:]' | sed 's/^0[xX]//' | tr 'a-f' 'A-F'
+  printf '%s' "$template" | sed \
+    -e "s|\${version}|${version}|g" \
+    -e "s|\${os}|${os}|g" \
+    -e "s|\${arch}|${arch}|g"
 }
 
 shell_quote() {
-  printf '%q' "$1"
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
 fish_quote() {
-  local value="$1"
-  value="${value//\\/\\\\}"
-  value="${value//\'/\\\'}"
-  printf "'%s'" "$value"
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")"
 }
 
 parse_args() {
@@ -108,7 +98,7 @@ detect_platform() {
       os=darwin
       ;;
     *)
-      fail "unsupported operating system '$os_name'; this installer supports macOS and Linux (on Windows use scripts/install.ps1)"
+      fail "unsupported operating system '$os_name'; this installer supports macOS and Linux (on Windows use scripts/install.ps1 or download the release zip)"
       ;;
   esac
   case "$arch_name" in
@@ -128,9 +118,7 @@ resolve_install_dir() {
   if [ -n "$install_dir" ]; then
     return 0
   fi
-  if [ -n "${XDG_BIN_HOME:-}" ]; then
-    install_dir="$XDG_BIN_HOME"
-  elif [ "$(id -u)" = "0" ] && [ -w /usr/local/bin ]; then
+  if [ "$(id -u)" = "0" ] && [ -w /usr/local/bin ]; then
     install_dir=/usr/local/bin
   else
     [ -n "${HOME:-}" ] || fail "HOME is not set; pass --dir or set JITGUARD_INSTALL_DIR"
@@ -170,9 +158,8 @@ resolve_version() {
     *) tag="v$tag" ;;
   esac
   version="${tag#v}"
-  if ! grep -Eq "$release_version_pattern" <<<"$version"; then
+  printf '%s\n' "$version" | grep -Eq "$release_version_pattern" ||
     fail "invalid release version '$version'"
-  fi
   tag="v$version"
 }
 
@@ -180,16 +167,10 @@ setup_workdir() {
   tmp_root="${TMPDIR:-/tmp}"
   tmp_root="${tmp_root%/}"
   tmp_dir="$(mktemp -d "${tmp_root}/jitguard-install.XXXXXX")" || fail "failed to create a temporary directory"
-  gnupg_home="$tmp_dir/gnupg"
-  mkdir -m 700 "$gnupg_home"
-  export GNUPGHOME="$gnupg_home"
-  trap cleanup EXIT
+  trap cleanup 0
 }
 
 cleanup() {
-  if command -v gpgconf >/dev/null 2>&1; then
-    gpgconf --homedir "$gnupg_home" --kill all >/dev/null 2>&1 || true
-  fi
   rm -rf "$tmp_dir" 2>/dev/null || true
 }
 
@@ -198,36 +179,6 @@ download_file() {
   local output="$2"
   curl --fail --silent --show-error --location --retry 3 --retry-delay 1 --output "$output" "$url" ||
     fail "failed to download ${url}"
-}
-
-verify_signature() {
-  local signature="$1" checksum="$2" public_key="$3"
-  local status_file="$tmp_dir/gpg.status" stderr_file="$tmp_dir/gpg.stderr"
-  local valid_lines count valid_fpr primary_fpr expected_fpr
-
-  gpg --batch --quiet --import "$public_key" >/dev/null 2>&1 ||
-    fail "failed to import the release signing key from ${public_key_file}"
-  if ! gpg --batch --quiet --status-fd 1 --verify "$signature" "$checksum" >"$status_file" 2>"$stderr_file"; then
-    cat "$stderr_file" >&2 || true
-    fail "GPG signature verification failed for ${checksum_file}"
-  fi
-  valid_lines="$(awk '$1=="[GNUPG:]" && $2=="VALIDSIG"' "$status_file")"
-  count="$(printf '%s\n' "$valid_lines" | awk 'NF { count++ } END { print count + 0 }')"
-  if [ "$count" -ne 1 ]; then
-    fail "expected exactly one valid GPG signature for ${checksum_file}, found ${count}"
-  fi
-  valid_fpr="$(printf '%s\n' "$valid_lines" | awk '{ print toupper($3) }')"
-  primary_fpr="$(printf '%s\n' "$valid_lines" | awk '{ print toupper($NF) }')"
-  [ -n "$valid_fpr" ] || fail "could not read the signing key fingerprint from GPG output"
-
-  expected_fpr="${JITGUARD_INSTALL_SIGNING_FINGERPRINT:-}"
-  if [ -n "$expected_fpr" ]; then
-    expected_fpr="$(normalize_fingerprint "$expected_fpr")"
-    [ -n "$expected_fpr" ] || fail "JITGUARD_INSTALL_SIGNING_FINGERPRINT is empty after normalisation"
-    if [ "$valid_fpr" != "$expected_fpr" ] && [ "$primary_fpr" != "$expected_fpr" ]; then
-      fail "signing key fingerprint mismatch: expected ${expected_fpr}, got ${valid_fpr}"
-    fi
-  fi
 }
 
 verify_archive_checksum() {
@@ -242,7 +193,7 @@ verify_archive_checksum() {
   [ "$match_count" -eq 1 ] ||
     fail "expected exactly one checksum entry for ${archive_name} in ${checksum_file}, found ${match_count}"
   expected_hash="$(printf '%s\n' "$checksum_matches" | tr 'A-F' 'a-f')"
-  grep -Eq '^[0-9a-f]{64}$' <<<"$expected_hash" ||
+  printf '%s\n' "$expected_hash" | grep -Eq '^[0-9a-f]{64}$' ||
     fail "invalid SHA-256 digest for ${archive_name} in ${checksum_file}"
   actual_hash="$(hash_file "$archive_path" | tr 'A-F' 'a-f')"
   [ "$actual_hash" = "$expected_hash" ] ||
@@ -277,14 +228,10 @@ extract_and_install() {
 }
 
 path_contains_dir() {
-  local dir="$1" entry
-  local entries=()
-  IFS=':' read -r -a entries <<<"${PATH:-}"
-  for entry in "${entries[@]}"; do
-    if [ "$entry" = "$dir" ]; then
-      return 0
-    fi
-  done
+  local dir="$1"
+  case ":${PATH:-}:" in
+    *":${dir}:"*) return 0 ;;
+  esac
   return 1
 }
 
@@ -296,34 +243,6 @@ path_syntax_for_shell() {
   else
     printf 'sh'
   fi
-}
-
-select_profiles() {
-  local shell_name="${1:-}" home="$2" name
-  shell_name="$(printf '%s' "${shell_name##*/}" | tr '[:upper:]' '[:lower:]')"
-  profiles=()
-  case "$shell_name" in
-    zsh)
-      profiles+=("${home}/.zprofile")
-      if [ -e "${home}/.zshrc" ]; then
-        profiles+=("${home}/.zshrc")
-      fi
-      ;;
-    bash)
-      profiles+=("${home}/.profile")
-      for name in .bashrc .bash_profile; do
-        if [ -e "${home}/${name}" ]; then
-          profiles+=("${home}/${name}")
-        fi
-      done
-      ;;
-    fish)
-      profiles+=("${home}/.config/fish/config.fish")
-      ;;
-    *)
-      profiles+=("${home}/.profile")
-      ;;
-  esac
 }
 
 build_path_line() {
@@ -348,33 +267,64 @@ add_profile_line() {
 }
 
 profile_display_name() {
-  local path="$1" home="$2"
-  if [ "${path#"${home}/"}" != "$path" ]; then
-    printf '%s/%s' '~' "${path#"${home}/"}"
-  else
-    printf '%s' "$path"
+  local path="$1" home="$2" prefix
+  prefix="${home}/"
+  case "$path" in
+    "${prefix}"*) printf '%s/%s' '~' "${path#"${prefix}"}" ;;
+    *) printf '%s' "$path" ;;
+  esac
+}
+
+add_profile() {
+  local profile="$1" line="$2" display status=0
+  display="$(profile_display_name "$profile" "$HOME")"
+  add_profile_line "$profile" "$line" || status=$?
+  if [ "$status" -eq 0 ]; then
+    if [ -n "$added_names" ]; then
+      added_names="${added_names}, "
+    fi
+    added_names="${added_names}${display}"
+  elif [ "$status" -eq 2 ]; then
+    if [ -n "$present_names" ]; then
+      present_names="${present_names}, "
+    fi
+    present_names="${present_names}${display}"
   fi
 }
 
-join_by_comma() {
-  local first=1 item
-  for item in "$@"; do
-    if [ "$first" -eq 1 ]; then
-      first=0
-    else
-      printf ', '
-    fi
-    printf '%s' "$item"
-  done
+add_profile_for_shell() {
+  local shell_name="$1" home="$2" path_line="$3" name
+  shell_name="$(printf '%s' "${shell_name##*/}" | tr '[:upper:]' '[:lower:]')"
+  case "$shell_name" in
+    zsh)
+      add_profile "${home}/.zprofile" "$path_line"
+      if [ -e "${home}/.zshrc" ]; then
+        add_profile "${home}/.zshrc" "$path_line"
+      fi
+      ;;
+    bash)
+      add_profile "${home}/.profile" "$path_line"
+      for name in .bashrc .bash_profile; do
+        if [ -e "${home}/${name}" ]; then
+          add_profile "${home}/${name}" "$path_line"
+        fi
+      done
+      ;;
+    fish)
+      add_profile "${home}/.config/fish/config.fish" "$path_line"
+      ;;
+    *)
+      add_profile "${home}/.profile" "$path_line"
+      ;;
+  esac
 }
 
 update_path() {
-  local dir="$1"
+  local dir="$1" syntax path_line
   if path_contains_dir "$dir"; then
     return 0
   fi
 
-  local syntax path_line
   syntax="$(path_syntax_for_shell "${SHELL:-}")"
   path_line="$(build_path_line "$dir" "$syntax")"
 
@@ -387,39 +337,27 @@ update_path() {
     return 0
   fi
 
-  select_profiles "${SHELL:-}" "$HOME"
-  local added=() present=() profile status=0 display
-  for profile in "${profiles[@]}"; do
-    if add_profile_line "$profile" "$path_line"; then
-      added+=("$(profile_display_name "$profile" "$HOME")")
-    else
-      status=$?
-      if [ "$status" -eq 2 ]; then
-        present+=("$(profile_display_name "$profile" "$HOME")")
-      fi
-    fi
-  done
+  added_names=''
+  present_names=''
+  add_profile_for_shell "${SHELL:-}" "$HOME" "$path_line"
 
-  if [ "${#added[@]}" -gt 0 ]; then
-    display="$(join_by_comma "${added[@]}")"
-    printf 'Added %s to your PATH in %s. Open a new shell or run:\n  %s\n' "$dir" "$display" "$path_line" >&2
-  elif [ "${#present[@]}" -gt 0 ]; then
-    display="$(join_by_comma "${present[@]}")"
-    printf '%s is already configured on PATH in %s. Open a new shell or run:\n  %s\n' "$dir" "$display" "$path_line" >&2
+  if [ -n "$added_names" ]; then
+    printf 'Added %s to your PATH in %s. Open a new shell or run:\n  %s\n' "$dir" "$added_names" "$path_line" >&2
+  elif [ -n "$present_names" ]; then
+    printf '%s is already configured on PATH in %s. Open a new shell or run:\n  %s\n' "$dir" "$present_names" "$path_line" >&2
   else
     printf 'Note: %s is not on your PATH and your shell profile could not be updated. Add it with:\n  %s\n' "$dir" "$path_line" >&2
   fi
 }
 
 main() {
-  version="${JITGUARD_INSTALL_VERSION:-${JITGUARD_VERSION:-}}"
+  version="${JITGUARD_VERSION:-}"
   install_dir="${JITGUARD_INSTALL_DIR:-}"
   base_url="${JITGUARD_INSTALL_BASE_URL:-https://github.com/JITGuard/jitguard-cli/releases}"
 
   parse_args "$@"
 
   require_command curl
-  require_command gpg
   require_command unzip
 
   if command -v sha256sum >/dev/null 2>&1; then
@@ -438,16 +376,10 @@ main() {
 
   archive_file="$(fill_template "$release_archive_template" "$version" "$os" "$arch")"
   checksum_file="$(fill_template "$release_checksum_template" "$version")"
-  signature_file="${checksum_file}.sig"
-  public_key_file="$release_signing_key_asset"
 
   setup_workdir
   release_url="${base_url}/download/${tag}"
   download_file "${release_url}/${checksum_file}" "$tmp_dir/$checksum_file"
-  download_file "${release_url}/${signature_file}" "$tmp_dir/$signature_file"
-  download_file "${release_url}/${public_key_file}" "$tmp_dir/$public_key_file"
-  verify_signature "$tmp_dir/$signature_file" "$tmp_dir/$checksum_file" "$tmp_dir/$public_key_file"
-
   download_file "${release_url}/${archive_file}" "$tmp_dir/$archive_file"
   verify_archive_checksum "$tmp_dir/$checksum_file" "$tmp_dir/$archive_file" "$archive_file"
   extract_and_install "$tmp_dir/$archive_file" "$archive_file"
