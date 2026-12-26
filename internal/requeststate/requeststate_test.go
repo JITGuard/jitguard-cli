@@ -10,7 +10,7 @@ import (
 func summary(id, displayState, promotionStatus string) api.RequestSummary {
 	item := api.RequestSummary{
 		AccessRequestID: id,
-		DisplayState:    displayState,
+		DisplayState:    api.RequestDisplayState(displayState),
 	}
 	if promotionStatus != "" {
 		item.Promotion = &api.RequestPromotion{

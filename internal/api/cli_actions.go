@@ -98,7 +98,7 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 	cursor := ""
 	for page := 0; page < 100; page++ {
 		query := url.Values{}
-		query.Set("status", "active")
+		query.Set("status", RequestStatusActive)
 		query.Set("limit", "100")
 		if cursor != "" {
 			query.Set("cursor", cursor)
@@ -111,7 +111,7 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 			if item.Promotion == nil {
 				continue
 			}
-			if item.Promotion.PromotionID == "" || item.Promotion.Status != "active" {
+			if item.Promotion.PromotionID == "" || item.Promotion.Status != RequestStatusActive {
 				continue
 			}
 			expiresAt := ""

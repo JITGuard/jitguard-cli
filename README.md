@@ -95,6 +95,45 @@ stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
 changed view, and `history` returns `{"items":[],"nextCursor":null}`. Unknown
 or foreign ids print a generic `access request <id> was not found` error and
 exit code `1`.
+## Request access
+
+Run `jitguard` in a terminal to open the request wizard
+(account → permission set → duration → reason). It lists only your eligible
+account/permission-set pairs from `GET /api/v1/cli/request-options`, locks
+completed steps with an Edit/back action (`esc`), asks for the reason on the
+final step, and submits with Enter. Supplying some positionals prefills the
+wizard at the remaining step; supplying all three submits without a TUI:
+
+```sh
+jitguard <account> <permission-set> <hours>
+jitguard request <account> <permission-set> <hours>   # unambiguous long form
+```
+
+- The account resolves by exact ID, then case-insensitive exact name, then a
+  unique name/ID prefix. Ambiguous matches list the candidate IDs.
+- The permission set resolves against your eligible pairs for that account
+  (exact ARN, case-insensitive exact name or unique prefix). Ineligible and
+  already-active pairs produce distinct errors.
+- Durations accept `2`, `2h`, `90m`, `1.5` (and compound/seconds forms) and
+  are normalised and checked against the pair's `maxDurationSeconds`.
+- `--reason` is optional in the shorthand and prefills the TUI reason step,
+  including for a bare `jitguard --reason ...` invocation.
+- Reserved subcommand names take precedence over the positional shorthand;
+  use `jitguard request ...` for accounts named like commands.
+- Without a TTY, incomplete input prints usage and exits with code `2` instead
+  of opening a wizard.
+
+Submission sends one `Idempotency-Key` per logical request and reuses the same
+key and identical JSON body bytes when retrying timeouts, `503 publish_failed`,
+`409 idempotency_in_progress` (after `Retry-After`) and rate limits. Then the
+CLI briefly observes `GET /api/v1/cli/requests/{accessRequestId}` with
+`waitSeconds=1`: `granted` exits `0`, `denied`/`rejected`/`failed`/`expired`
+print the outcome and exit `1`, and a still-pending request prints its id with
+guidance for `status` and `watch`, exiting with the pending code `3`. A request
+accepted by the server whose record is not readable yet (pre-intake `404`) or
+cannot be observed after acceptance also falls back to that pending outcome, so
+the caller always receives the id and never retries a duplicate submission.
+`--json` writes the same fields as one clean JSON document on stdout.
 
 ## Extend, end and approve
 
@@ -185,21 +224,22 @@ instruction and exits with code `4`.
 stderr so stdout stays clean. `login` and `logout` emit newline-delimited
 events (`logged_in`, `logged_out`), `devices` writes `{"sessions": [...]}` and
 `devices revoke` emits a `session_revoked` event; `watch` writes one JSON
-request view per changed view.
+request view per changed view; request commands write one outcome object.
 
 | Exit code | Meaning |
 |-----------|---------|
 | `0` | Success |
 | `1` | Command failed (network error, denial, expiry, storage failure) |
 | `2` | Usage or configuration error |
-| `3` | Pending (reserved for asynchronous request commands) |
+| `3` | Pending (request submitted and still awaiting an approval/decision) |
 | `4` | Upgrade required (server returned HTTP 426) |
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
-Commands currently available: `login`, `logout`, `devices`, `status`, `show`,
-`watch`, `history`, `extend`, `end`, `approvals`, `approve`, `deny`, `version`
-and `help`. Request and remaining commands ship in follow-up tickets on the
-same shared client, endpoint, output, exit-code and credential-store plumbing.
+Commands currently available: `login`, `request` (and the positional
+shorthand), `logout`, `devices`, `status`, `show`, `watch`, `history`,
+`extend`, `end`, `approvals`, `approve`, `deny`, `version` and `help`.
+Remaining commands ship in follow-up tickets on the same shared client,
+endpoint, output, exit-code and credential-store plumbing.
 
 Flags may appear before or after positional arguments (for example
 `jitguard show AR#... --json`).

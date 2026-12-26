@@ -86,7 +86,7 @@ func Summary(id, displayState string, requestedAt time.Time, opts ...SummaryOpti
 		DurationSeconds:   7200,
 		Reason:            Reason,
 		State:             displayState,
-		DisplayState:      displayState,
+		DisplayState:      api.RequestDisplayState(displayState),
 	}
 	switch displayState {
 	case "approved":

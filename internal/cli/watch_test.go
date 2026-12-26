@@ -138,7 +138,7 @@ func TestWatchJSONEmitsEachChangedView(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &views[i]); err != nil {
 			t.Fatalf("line %d is not valid JSON: %q: %v", i, line, err)
 		}
-		if views[i].AccessRequestID != "AR#watch" || views[i].DisplayState != wantStates[i] {
+		if views[i].AccessRequestID != "AR#watch" || string(views[i].DisplayState) != wantStates[i] {
 			t.Fatalf("line %d = %+v, want AR#watch state %s", i, views[i], wantStates[i])
 		}
 	}
@@ -226,7 +226,7 @@ func TestWatchJSONSkipsUnchangedViews(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &body); err != nil {
 			t.Fatalf("line is not valid JSON: %q: %v", line, err)
 		}
-		states = append(states, body.DisplayState)
+		states = append(states, string(body.DisplayState))
 	}
 	if strings.Join(states, ",") != "pending_approval,granted" {
 		t.Fatalf("json states = %v, want pending_approval,granted", states)

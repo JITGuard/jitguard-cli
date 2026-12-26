@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +55,29 @@ func runBinary(t *testing.T, binary string, extraEnv []string, args ...string) (
 	return code, stdout.String(), stderr.String()
 }
 
+func runBinaryTo(t *testing.T, binary string, stdout io.Writer, args ...string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Stdout = stdout
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run %v error = %v; stderr=%q", args, err, stderr.String())
+		}
+		code = exitErr.ExitCode()
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("run %v did not finish: %v", args, ctx.Err())
+	}
+	return code, stderr.String()
+}
+
 func writeSmokeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -101,6 +125,45 @@ func TestCompiledBinarySmokeAgainstFakeAPI(t *testing.T) {
 		}
 		if stderr != "" {
 			t.Fatalf("version --json stderr = %q, want empty", stderr)
+		}
+	})
+
+	t.Run("request incomplete input is non-interactive without a TTY", func(t *testing.T) {
+		code, stdout, stderr := runBinary(t, binary, nil, "request", "267047063437")
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if stdout != "" {
+			t.Fatalf("stdout = %q, want empty on usage error", stdout)
+		}
+		if !strings.Contains(stderr, "Usage: jitguard request") {
+			t.Fatalf("stderr = %q, want request usage", stderr)
+		}
+
+		code, stdout, stderr = runBinary(t, binary, nil)
+		if code != 2 {
+			t.Fatalf("bare exit code = %d, want 2; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Usage: jitguard") {
+			t.Fatalf("bare stderr = %q, want root usage", stderr)
+		}
+	})
+
+	t.Run("character-device stdout is non-interactive", func(t *testing.T) {
+		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", os.DevNull, err)
+		}
+		defer devNull.Close()
+
+		code, stderr := runBinaryTo(t, binary, devNull)
+		if code != 2 || !strings.Contains(stderr, "Usage: jitguard") {
+			t.Fatalf("bare with %s stdout: code=%d stderr=%q, want usage exit 2", os.DevNull, code, stderr)
+		}
+
+		code, stderr = runBinaryTo(t, binary, devNull, "request", "267047063437")
+		if code != 2 || !strings.Contains(stderr, "Usage: jitguard request") {
+			t.Fatalf("partial request with %s stdout: code=%d stderr=%q, want request usage exit 2", os.DevNull, code, stderr)
 		}
 	})
 

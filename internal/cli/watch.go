@@ -55,7 +55,7 @@ func runWatch(ctx context.Context, inv *Invocation) error {
 			snapshot := *detail
 			last = &snapshot
 		}
-		if requeststate.IsTerminalDisplayState(detail.DisplayState) {
+		if requeststate.IsTerminalDisplayState(string(detail.DisplayState)) {
 			return nil
 		}
 	}

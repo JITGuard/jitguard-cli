@@ -49,7 +49,7 @@ func IsInFlightDisplayState(state string) bool {
 
 // IsHistoryOutcome reports whether a request belongs in terminal history.
 func IsHistoryOutcome(item api.RequestSummary) bool {
-	if _, ok := terminalOutcomeSet[item.DisplayState]; ok {
+	if _, ok := terminalOutcomeSet[string(item.DisplayState)]; ok {
 		return true
 	}
 	if item.DisplayState != DisplayGranted || item.Promotion == nil {
@@ -71,8 +71,8 @@ func FilterHistory(items []api.RequestSummary) []api.RequestSummary {
 
 // HistoryOutcomeLabel renders the terminal outcome label for history rows.
 func HistoryOutcomeLabel(item api.RequestSummary) string {
-	if _, ok := terminalOutcomeSet[item.DisplayState]; ok {
-		return item.DisplayState
+	if _, ok := terminalOutcomeSet[string(item.DisplayState)]; ok {
+		return string(item.DisplayState)
 	}
 	if item.DisplayState == DisplayGranted {
 		if item.Promotion == nil {
@@ -87,7 +87,7 @@ func HistoryOutcomeLabel(item api.RequestSummary) string {
 			return "granted (Promotion " + item.Promotion.Status + ")"
 		}
 	}
-	return item.DisplayState
+	return string(item.DisplayState)
 }
 
 // HistoryReasonCode picks the Promotion end reason before the request reason code.
@@ -156,6 +156,6 @@ func RequestStateLabel(detail *api.RequestDetail) string {
 	case "":
 		return detail.State
 	default:
-		return detail.DisplayState
+		return string(detail.DisplayState)
 	}
 }
