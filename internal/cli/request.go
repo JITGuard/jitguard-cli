@@ -37,26 +37,6 @@ type exitStatusError struct {
 
 func (e *exitStatusError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
 
-var reservedCommandNames = map[string]bool{
-	"request":    true,
-	"status":     true,
-	"show":       true,
-	"watch":      true,
-	"history":    true,
-	"extend":     true,
-	"end":        true,
-	"approvals":  true,
-	"approve":    true,
-	"deny":       true,
-	"devices":    true,
-	"login":      true,
-	"logout":     true,
-	"help":       true,
-	"version":    true,
-	"completion": true,
-	"__complete": true,
-}
-
 func requestCommand() *Command {
 	return &Command{
 		Name:    "request",

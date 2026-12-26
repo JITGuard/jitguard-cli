@@ -137,23 +137,78 @@ the caller always receives the id and never retries a duplicate submission.
 
 ## Shell completion
 
-Generate and install dynamic completion for bash, zsh, fish or PowerShell:
+Generate and install dynamic completion for bash, zsh, fish or PowerShell.
+
+### bash
+
+The generated script is self-contained and works with any bash, including the
+macOS default bash 3.2, without bash-completion. Add this line to `~/.bashrc`
+(and `~/.bash_profile` for login shells on macOS):
 
 ```sh
-# bash (or add: eval "$(jitguard completion bash)" to ~/.bashrc)
+eval "$(jitguard completion bash)"
+```
+
+If bash-completion is installed, you can instead save it under its completions
+directory:
+
+```sh
 mkdir -p ~/.local/share/bash-completion/completions
 jitguard completion bash > ~/.local/share/bash-completion/completions/jitguard
+```
 
-# zsh: write the function into a directory on $fpath, then run compinit
-jitguard completion zsh > "${fpath[1]}/_jitguard"
-# or, in ~/.zshrc after compinit: eval "$(jitguard completion zsh)"
+### zsh
 
-# fish
+Create a completion directory on `$fpath` (or choose one you can write to) and
+write the function there before `compinit` runs:
+
+```sh
+mkdir -p ~/.zsh/completions
+jitguard completion zsh > ~/.zsh/completions/_jitguard
+```
+
+Then in `~/.zshrc`:
+
+```sh
+fpath=(~/.zsh/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Alternatively, after `compinit` in `~/.zshrc`:
+
+```sh
+eval "$(jitguard completion zsh)"
+```
+
+### fish
+
+```fish
 mkdir -p ~/.config/fish/completions
 jitguard completion fish > ~/.config/fish/completions/jitguard.fish
+```
 
-# PowerShell: add this line to your $PROFILE
-jitguard completion powershell | Out-String | Invoke-Expression
+If `XDG_CONFIG_HOME` is set, the completions directory is
+`$XDG_CONFIG_HOME/fish/completions`; you can also load it directly from
+`~/.config/fish/config.fish` with `jitguard completion fish | source`.
+
+### PowerShell
+
+PowerShell completion requires PowerShell 6 or later (`pwsh`). Windows
+PowerShell 5.1 (`powershell.exe`) has no native argument completer support;
+loading the script there prints a warning explaining the requirement and does
+not register completion. Create the profile directory and file if needed, then
+append the loader line to `$PROFILE`:
+
+```powershell
+$profileDir = Split-Path -Parent $PROFILE
+if (-not (Test-Path -Path $profileDir)) {
+    New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+}
+if (-not (Test-Path -Path $PROFILE)) {
+    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+}
+Add-Content -Path $PROFILE -Value 'jitguard completion powershell | Out-String | Invoke-Expression'
+. $PROFILE
 ```
 
 The scripts complete subcommands (including `completion <shell>` and
@@ -165,41 +220,20 @@ The scripts complete subcommands (including `completion <shell>` and
    `GET /api/v1/cli/request-options`.
 2. The second completes permission-set ARNs and names for the selected account,
    resolved the same way as `jitguard request` (exact ID/name or unique prefix).
-3. The third completes duration suggestions (`5m`, `30m`, `2h`, ...) that fit
-   within the selected pair's `maxDurationSeconds`, using the same duration
-   grammar as `request`.
+3. The third completes a fixed list of common durations (`5m`, `30m`, `2h`, ...
+   up to `48h`) that fit within the selected pair's `maxDurationSeconds`; every
+   suggestion is a valid `request` duration input.
 
 Candidate logic lives in Go behind the hidden `jitguard __complete` command so
 the logic stays in sync across all four shells. Request options are cached
-locally for 60 seconds per API endpoint and caller (CLI session) under the user
-cache directory (`jitguard-cli/completion-options.json`). Completion uses the
-endpoint from a typed `--endpoint` flag, then `JITGUARD_ENDPOINT`, then the
-production origin. If you are not logged in, offline, or the API returns any
-error, completion fails silently with no candidates and no error text in the
-shell buffer; the generated scripts also discard stderr. A fresh cache keeps
-working offline, while an expired cache is not reused after a failed refresh.
-
-### Manual completion check (for PR review)
-
-Build `jitguard` onto `PATH`, load the generated script for your shell, and
-check the request flow:
-
-```sh
-go build -o /tmp/jitguard-check/jitguard .
-PATH="/tmp/jitguard-check:$PATH" bash
-source <(jitguard completion bash)
-
-jitguard req<TAB>                       # completes request
-jitguard request <TAB>                  # eligible account IDs and names
-jitguard request <account> <TAB>        # permission sets for that account
-jitguard request <account> <ps> <TAB>   # durations within the pair's maximum
-```
-
-Repeat with `jitguard completion zsh > "${fpath[1]}/_jitguard"` and
-`compinit`, with the fish completion file above, or with the PowerShell
-`$PROFILE` line. Confirm that subcommands, accounts, permission sets and
-durations complete, and that after `jitguard logout` (or with the API
-unreachable) `<TAB>` adds no candidates and prints no error.
+locally for 60 seconds per API endpoint and caller (CLI session) in user-only
+files under the user cache directory (`jitguard-cli/completion-options/`).
+Completion uses the endpoint from a typed `--endpoint` flag, then
+`JITGUARD_ENDPOINT`, then the production origin. If you are not logged in,
+offline, or the API returns any error, completion fails silently with no
+candidates and no error text in the shell buffer; the generated scripts also
+discard stderr. A fresh cache keeps working offline, while an expired cache is
+not reused after a failed refresh.
 
 ## Extend, end and approve
 

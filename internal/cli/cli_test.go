@@ -172,16 +172,16 @@ func newHarness(t *testing.T, handler http.Handler) *harness {
 	}
 	t.Cleanup(h.server.Close)
 	h.deps = cli.Deps{
-		Version:             testVersion,
-		Getenv:              func(key string) string { return h.env[key] },
-		Hostname:            func() (string, error) { return "laptop-1", nil },
-		Platform:            "linux/amd64",
-		HTTPClient:          h.server.Client(),
-		Store:               h.store,
-		Sleep:               h.sleeper.Sleep,
-		Now:                 func() time.Time { return h.now },
-		NewIdempotencyKey:   h.keys.mint,
-		CompletionCachePath: filepath.Join(t.TempDir(), "completion-options.json"),
+		Version:            testVersion,
+		Getenv:             func(key string) string { return h.env[key] },
+		Hostname:           func() (string, error) { return "laptop-1", nil },
+		Platform:           "linux/amd64",
+		HTTPClient:         h.server.Client(),
+		Store:              h.store,
+		Sleep:              h.sleeper.Sleep,
+		Now:                func() time.Time { return h.now },
+		NewIdempotencyKey:  h.keys.mint,
+		CompletionCacheDir: filepath.Join(t.TempDir(), "completion-options"),
 	}
 	return h
 }

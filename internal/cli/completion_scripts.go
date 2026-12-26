@@ -3,18 +3,70 @@ package cli
 import "strings"
 
 const bashCompletionScript = `# bash completion for jitguard
-# Install: eval "$(jitguard completion bash)"
+# Install: eval "$(jitguard completion bash)" in ~/.bashrc (no bash-completion required)
 
 _jitguard_completion() {
-  local line
-  local current="${COMP_WORDS[COMP_CWORD]}"
-  local -a args=()
-  local i
-  for ((i = 1; i < COMP_CWORD; i++)); do
-    args+=("${COMP_WORDS[i]}")
+  local compiled="${COMP_LINE:0:COMP_POINT}"
+  local -a words
+  local word=""
+  local quote=""
+  local escaped=0
+  local started=0
+  local i c
+  for ((i = 0; i < ${#compiled}; i++)); do
+    c="${compiled:i:1}"
+    if (( escaped )); then
+      word+="$c"
+      escaped=0
+      continue
+    fi
+    if [[ -n "$quote" ]]; then
+      if [[ "$c" == "$quote" ]]; then
+        quote=""
+      elif [[ "$quote" == '"' && "$c" == '\' ]]; then
+        escaped=1
+      else
+        word+="$c"
+      fi
+      continue
+    fi
+    case "$c" in
+      '\')
+        escaped=1
+        started=1
+        ;;
+      "'"|'"')
+        quote="$c"
+        started=1
+        ;;
+      ' '|$'\t'|$'\n')
+        if (( started )); then
+          words+=("$word")
+          word=""
+          started=0
+        fi
+        ;;
+      *)
+        word+="$c"
+        started=1
+        ;;
+    esac
   done
+  if (( escaped )); then
+    word+='\'
+    started=1
+  fi
+  local current=""
+  if (( started )); then
+    current="$word"
+  fi
+  local -a args
+  if (( ${#words[@]} > 1 )); then
+    args=("${words[@]:1}")
+  fi
   args+=("--current=${current}")
   COMPREPLY=()
+  local line
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     COMPREPLY+=("$line")
@@ -27,7 +79,8 @@ complete -F _jitguard_completion jitguard
 
 const zshCompletionScript = `#compdef jitguard
 # zsh completion for jitguard
-# Install: jitguard completion zsh > "${fpath[1]}/_jitguard"
+# Install: jitguard completion zsh > ~/.zsh/completions/_jitguard with ~/.zsh/completions on $fpath before compinit,
+# or eval "$(jitguard completion zsh)" in ~/.zshrc after compinit.
 
 _jitguard() {
   local line
@@ -63,7 +116,7 @@ function __jitguard_complete
     set -l tokens (commandline -opc)
     set -e tokens[1]
     set -l current (commandline -ct)
-    command jitguard __complete $tokens "--current=$current" 2>/dev/null
+    command jitguard __complete "$tokens" "--current=$current" 2>/dev/null
     return 0
 end
 
@@ -71,9 +124,22 @@ complete -c jitguard -f -a '(__jitguard_complete)'
 `
 
 const powershellCompletionScript = `# PowerShell completion for jitguard
+# Requires PowerShell 6 or later (pwsh); Windows PowerShell 5.1 has no native argument completer support.
 # Install: add "jitguard completion powershell | Out-String | Invoke-Expression" to $PROFILE.
 
-Register-ArgumentCompleter -Native -CommandName jitguard -ScriptBlock {
+function __jitguard_unquote {
+    param([string]$Value)
+    if ($Value.Length -ge 2) {
+        $first = $Value[0]
+        $last = $Value[$Value.Length - 1]
+        if (($first -eq "'" -and $last -eq "'") -or ($first -eq '"' -and $last -eq '"')) {
+            return $Value.Substring(1, $Value.Length - 2)
+        }
+    }
+    return $Value
+}
+
+function __jitguard_complete {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $completeArgs = @()
@@ -83,13 +149,15 @@ Register-ArgumentCompleter -Native -CommandName jitguard -ScriptBlock {
         if ($element.Extent.EndOffset -ge $cursorPosition) {
             break
         }
-        if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-            $completeArgs += $element.Value
+        $isString = ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst])
+        if ($isString) {
+            $completeArgs += [string]$element.Value
         } else {
-            $completeArgs += $element.Extent.Text
+            $completeArgs += __jitguard_unquote -Value ([string]$element.Extent.Text)
         }
     }
-    $completeArgs += "--current=$wordToComplete"
+    $current = __jitguard_unquote -Value ([string]$wordToComplete)
+    $completeArgs += "--current=$current"
 
     $results = @()
     try {
@@ -104,19 +172,45 @@ Register-ArgumentCompleter -Native -CommandName jitguard -ScriptBlock {
         [System.Management.Automation.CompletionResult]::new($result, $result, 'ParameterValue', $result)
     }
 }
+
+if ($PSVersionTable.PSVersion.Major -ge 6) {
+    Register-ArgumentCompleter -Native -CommandName jitguard -ScriptBlock {
+        param($wordToComplete, $commandAst, $cursorPosition)
+        __jitguard_complete $wordToComplete $commandAst $cursorPosition
+    }
+} else {
+    Write-Warning ("jitguard shell completion requires PowerShell 6 or later (pwsh); " +
+        "Windows PowerShell " + $PSVersionTable.PSVersion + " does not support native argument completers. " +
+        'Install PowerShell 7 from https://aka.ms/powershell and add this line to $PROFILE.')
+}
 `
 
-func completionScript(shell string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(shell)) {
-	case "bash":
-		return bashCompletionScript, true
-	case "zsh":
-		return zshCompletionScript, true
-	case "fish":
-		return fishCompletionScript, true
-	case "powershell":
-		return powershellCompletionScript, true
-	default:
-		return "", false
+type completionShell struct {
+	name   string
+	script string
+}
+
+var completionShells = []completionShell{
+	{name: "bash", script: bashCompletionScript},
+	{name: "zsh", script: zshCompletionScript},
+	{name: "fish", script: fishCompletionScript},
+	{name: "powershell", script: powershellCompletionScript},
+}
+
+func completionShellNames() []string {
+	names := make([]string, 0, len(completionShells))
+	for _, shell := range completionShells {
+		names = append(names, shell.name)
 	}
+	return names
+}
+
+func completionScript(shell string) (string, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(shell))
+	for _, candidate := range completionShells {
+		if candidate.name == normalized {
+			return candidate.script, true
+		}
+	}
+	return "", false
 }

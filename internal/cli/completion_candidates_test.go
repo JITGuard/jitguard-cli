@@ -15,7 +15,18 @@ const (
 	completionSandboxAccountName = "sandbox"
 	completionSandboxARN         = "arn:aws:sso:::permissionSet/ssoins-test/ps-sandbox-admin"
 	completionSandboxName        = "Sandbox-Admin"
+	completionViewerMaxDuration  = 3600
+	completionSandboxMaxDuration = 7200
 )
+
+var completionAllDurations = []string{
+	"5m", "10m", "15m", "30m", "45m", "1h", "90m", "2h",
+	"4h", "8h", "12h", "24h", "48h",
+}
+
+func completionDurationsWithin(count int) []string {
+	return append([]string(nil), completionAllDurations[:count]...)
+}
 
 func completionOptionsFixture() []api.RequestOption {
 	return []api.RequestOption{
@@ -31,14 +42,14 @@ func completionOptionsFixture() []api.RequestOption {
 			AccountName:        requestAccountName,
 			PermissionSetARN:   requestViewerPSARN,
 			PermissionSetName:  requestViewerPSName,
-			MaxDurationSeconds: 3600,
+			MaxDurationSeconds: completionViewerMaxDuration,
 		},
 		{
 			AccountID:          completionSandboxAccountID,
 			AccountName:        completionSandboxAccountName,
 			PermissionSetARN:   completionSandboxARN,
 			PermissionSetName:  completionSandboxName,
-			MaxDurationSeconds: 7200,
+			MaxDurationSeconds: completionSandboxMaxDuration,
 		},
 	}
 }
@@ -161,21 +172,21 @@ func TestCompletionDurationSuggestionsRespectPairMaximumAndGrammar(t *testing.T)
 			account: requestAccountID,
 			ps:      requestPSName,
 			max:     requestMaxDuration,
-			want:    []string{"5m", "10m", "15m", "30m", "45m", "1h", "90m", "2h", "4h", "8h", "12h", "24h", "48h"},
+			want:    completionDurationsWithin(len(completionAllDurations)),
 		},
 		{
 			name:    "1 hour maximum",
 			account: requestAccountID,
 			ps:      requestViewerPSName,
-			max:     3600,
-			want:    []string{"5m", "10m", "15m", "30m", "45m", "1h"},
+			max:     completionViewerMaxDuration,
+			want:    completionDurationsWithin(6),
 		},
 		{
 			name:    "2 hour maximum",
 			account: completionSandboxAccountName,
 			ps:      completionSandboxName,
-			max:     7200,
-			want:    []string{"5m", "10m", "15m", "30m", "45m", "1h", "90m", "2h"},
+			max:     completionSandboxMaxDuration,
+			want:    completionDurationsWithin(8),
 		},
 	}
 	for _, tt := range tests {
@@ -204,7 +215,7 @@ func TestCompletionDurationSuggestionsFilterByPrefixAndMaximum(t *testing.T) {
 
 func TestCompletionRequestResolvesPermissionSetFormsForDurations(t *testing.T) {
 	forms := []string{requestPSARN, requestPSName, "jitguard-admin", "JitGuard-Ad"}
-	want := []string{"5m", "10m", "15m", "30m", "45m", "1h", "90m", "2h", "4h", "8h", "12h", "24h", "48h"}
+	want := completionDurationsWithin(len(completionAllDurations))
 	for _, permissionSet := range forms {
 		t.Run(permissionSet, func(t *testing.T) {
 			h, _ := newCompletionHarness(t, completionOptionsFixture())

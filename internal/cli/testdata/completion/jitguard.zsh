@@ -1,6 +1,7 @@
 #compdef jitguard
 # zsh completion for jitguard
-# Install: jitguard completion zsh > "${fpath[1]}/_jitguard"
+# Install: jitguard completion zsh > ~/.zsh/completions/_jitguard with ~/.zsh/completions on $fpath before compinit,
+# or eval "$(jitguard completion zsh)" in ~/.zshrc after compinit.
 
 _jitguard() {
   local line
