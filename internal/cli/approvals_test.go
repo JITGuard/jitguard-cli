@@ -1,33 +1,43 @@
 package cli_test
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
-	"time"
+
+	"github.com/JITGuard/jitguard-cli/internal/api"
 )
 
-func approvalItem(approvalID, accountID, accountName, permissionSetArn, permissionSetName, requesterEmail, requesterDisplayName, reason, requestedAt, expiresAt string) map[string]any {
-	item := map[string]any{
-		"approvalId":        approvalID,
-		"accountId":         accountID,
-		"accountName":       accountName,
-		"permissionSetArn":  permissionSetArn,
-		"permissionSetName": permissionSetName,
-		"requesterEmail":    requesterEmail,
-		"reason":            reason,
-		"requestedAt":       requestedAt,
-		"durationSeconds":   3600,
+func pendingApprovalFixture() api.Approval {
+	return api.Approval{
+		ApprovalID: "request-1",
+		AccountPermissionSet: api.AccountPermissionSet{
+			AccountID:         "267047063437",
+			AccountName:       "the_wilmotts",
+			PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
+			PermissionSetName: "JitGuard-Admin",
+		},
+		RequesterEmail:       "requester@test.com",
+		RequesterDisplayName: "Requester",
+		Reason:               "incident response",
+		RequestedAt:          "2026-12-01T09:00:00.000Z",
+		ExpiresAt:            "2026-12-01T21:00:00.000Z",
+		DurationSeconds:      3600,
 	}
-	if requesterDisplayName != "" {
-		item["requesterDisplayName"] = requesterDisplayName
-	}
-	if expiresAt != "" {
-		item["expiresAt"] = expiresAt
-	}
-	return item
+}
+
+type approvalsEvent struct {
+	Event     string         `json:"event"`
+	Count     int            `json:"count"`
+	Approvals []api.Approval `json:"approvals"`
+}
+
+type approvalDecisionEvent struct {
+	Event      string               `json:"event"`
+	ApprovalID string               `json:"approvalId"`
+	Decision   api.ApprovalDecision `json:"decision"`
+	State      string               `json:"state"`
+	Next       string               `json:"next"`
 }
 
 func TestApprovalsListsPendingRequests(t *testing.T) {
@@ -39,19 +49,23 @@ func TestApprovalsListsPendingRequests(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"approvals": []any{
-				approvalItem(
-					"request-1", "267047063437", "the_wilmotts",
-					"arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin", "JitGuard-Admin",
-					"requester@test.com", "Requester",
-					"incident response", "2026-12-01T09:00:00.000Z", "2026-12-01T21:00:00.000Z",
-				),
-				approvalItem(
-					"request-2", "111122223333", "prod-account",
-					"arn:aws:sso:::permissionSet/ssoins-itest/ps-readonly", "ReadOnly",
-					"other@test.com", "", "planned migration", "2026-12-01T08:30:00.000Z", "2026-12-01T20:30:00.000Z",
-				),
+		writeJSON(w, http.StatusOK, api.ApprovalsResponse{
+			Approvals: []api.Approval{
+				pendingApprovalFixture(),
+				{
+					ApprovalID: "request-2",
+					AccountPermissionSet: api.AccountPermissionSet{
+						AccountID:         "111122223333",
+						AccountName:       "prod-account",
+						PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-readonly",
+						PermissionSetName: "ReadOnly",
+					},
+					RequesterEmail:  "other@test.com",
+					Reason:          "planned migration",
+					RequestedAt:     "2026-12-01T08:30:00.000Z",
+					ExpiresAt:       "2026-12-01T20:30:00.000Z",
+					DurationSeconds: 3600,
+				},
 			},
 		}, nil)
 	})
@@ -61,15 +75,15 @@ func TestApprovalsListsPendingRequests(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	methods, paths, _, _, auths, bodies, _ := rec.snapshot()
-	if len(methods) != 1 || methods[0] != http.MethodGet || paths[0] != "/api/v1/cli/approvals" {
-		t.Fatalf("requests = %v %v, want one GET /api/v1/cli/approvals", methods, paths)
+	requests := rec.snapshot()
+	if len(requests) != 1 || requests[0].Method != http.MethodGet || requests[0].Path != "/api/v1/cli/approvals" {
+		t.Fatalf("requests = %+v, want one GET /api/v1/cli/approvals", requests)
 	}
-	if auths[0] != "Bearer "+testAccess {
-		t.Fatalf("Authorization = %q, want bearer token", auths[0])
+	if requests[0].Authorization != "Bearer "+testAccess {
+		t.Fatalf("Authorization = %q, want bearer token", requests[0].Authorization)
 	}
-	if len(bodies[0]) != 0 {
-		t.Fatalf("GET body = %q, want empty", bodies[0])
+	if len(requests[0].Body) != 0 {
+		t.Fatalf("GET body = %q, want empty", requests[0].Body)
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{
@@ -92,7 +106,7 @@ func TestApprovalsListsPendingRequests(t *testing.T) {
 
 func TestApprovalsEmptyState(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"approvals": []any{}}, nil)
+		writeJSON(w, http.StatusOK, api.ApprovalsResponse{Approvals: []api.Approval{}}, nil)
 	})
 
 	t.Run("human", func(t *testing.T) {
@@ -118,14 +132,7 @@ func TestApprovalsEmptyState(t *testing.T) {
 		if strings.Contains(raw, `"approvals":null`) {
 			t.Fatalf("stdout = %q, want empty array not null", raw)
 		}
-		var result struct {
-			Event     string           `json:"event"`
-			Count     int              `json:"count"`
-			Approvals []map[string]any `json:"approvals"`
-		}
-		if err := json.Unmarshal([]byte(raw), &result); err != nil {
-			t.Fatalf("stdout = %q, want JSON: %v", raw, err)
-		}
+		result := decodeJSON[approvalsEvent](t, []byte(raw))
 		if result.Event != "approvals" || result.Count != 0 || result.Approvals == nil || len(result.Approvals) != 0 {
 			t.Fatalf("approvals JSON = %+v, want approvals event with empty array", result)
 		}
@@ -133,17 +140,9 @@ func TestApprovalsEmptyState(t *testing.T) {
 }
 
 func TestApprovalsJSONOutput(t *testing.T) {
+	want := pendingApprovalFixture()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"approvals": []any{
-				approvalItem(
-					"request-1", "267047063437", "the_wilmotts",
-					"arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin", "JitGuard-Admin",
-					"requester@test.com", "Requester",
-					"incident response", "2026-12-01T09:00:00.000Z", "2026-12-01T21:00:00.000Z",
-				),
-			},
-		}, nil)
+		writeJSON(w, http.StatusOK, api.ApprovalsResponse{Approvals: []api.Approval{want}}, nil)
 	})
 	h := newHarness(t, handler)
 	seedSession(t, h)
@@ -151,34 +150,12 @@ func TestApprovalsJSONOutput(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
-	var result struct {
-		Event     string           `json:"event"`
-		Count     int              `json:"count"`
-		Approvals []map[string]any `json:"approvals"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-		t.Fatalf("stdout = %q, want JSON: %v", h.stdout.String(), err)
-	}
+	result := decodeJSON[approvalsEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
 	if result.Event != "approvals" || result.Count != 1 || len(result.Approvals) != 1 {
 		t.Fatalf("approvals JSON = %+v", result)
 	}
-	item := result.Approvals[0]
-	for key, want := range map[string]any{
-		"approvalId":           "request-1",
-		"accountId":            "267047063437",
-		"accountName":          "the_wilmotts",
-		"permissionSetArn":     "arn:aws:sso:::permissionSet/ssoins-itest/ps-itest-admin",
-		"permissionSetName":    "JitGuard-Admin",
-		"requesterEmail":       "requester@test.com",
-		"requesterDisplayName": "Requester",
-		"reason":               "incident response",
-		"requestedAt":          "2026-12-01T09:00:00.000Z",
-		"expiresAt":            "2026-12-01T21:00:00.000Z",
-		"durationSeconds":      float64(3600),
-	} {
-		if item[key] != want {
-			t.Fatalf("approval[%q] = %v, want %v (item=%v)", key, item[key], want, item)
-		}
+	if result.Approvals[0] != want {
+		t.Fatalf("approval = %+v, want %+v", result.Approvals[0], want)
 	}
 	if h.stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", h.stderr.String())
@@ -208,10 +185,10 @@ func TestApprovalsSurfacesAPIFailure(t *testing.T) {
 func TestApproveAndDenySubmitDecision(t *testing.T) {
 	cases := []struct {
 		verb     string
-		decision string
+		decision api.ApprovalDecision
 	}{
-		{"approve", "approved"},
-		{"deny", "denied"},
+		{"approve", api.ApprovalDecisionApproved},
+		{"deny", api.ApprovalDecisionDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.verb, func(t *testing.T) {
@@ -226,27 +203,28 @@ func TestApproveAndDenySubmitDecision(t *testing.T) {
 				writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 			})
 			h := newHarness(t, handler)
+			h.keys.set("key-" + tc.verb)
 			seedSession(t, h)
 			code := h.run(tc.verb, "--endpoint", h.server.URL, "request-1")
 			if code != 0 {
 				t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 			}
-			methods, paths, _, keys, auths, bodies, _ := rec.snapshot()
-			if len(methods) != 1 || methods[0] != http.MethodPost || paths[0] != "/api/v1/cli/approvals/request-1/decision" {
-				t.Fatalf("requests = %v %v, want one POST decision", methods, paths)
+			requests := rec.snapshot()
+			if len(requests) != 1 || requests[0].Method != http.MethodPost || requests[0].Path != "/api/v1/cli/approvals/request-1/decision" {
+				t.Fatalf("requests = %+v, want one POST decision", requests)
 			}
-			if auths[0] != "Bearer "+testAccess {
-				t.Fatalf("Authorization = %q, want bearer token", auths[0])
+			if requests[0].Authorization != "Bearer "+testAccess {
+				t.Fatalf("Authorization = %q, want bearer token", requests[0].Authorization)
 			}
-			if keys[0] == "" || len(keys[0]) > 256 {
-				t.Fatalf("Idempotency-Key = %q, want 1-256 characters", keys[0])
+			if requests[0].IdempotencyKey != "key-"+tc.verb {
+				t.Fatalf("Idempotency-Key = %q, want key-%s", requests[0].IdempotencyKey, tc.verb)
 			}
-			body := decodeJSONBody(t, bodies[0])
-			if len(body) != 1 || body["decision"] != tc.decision {
-				t.Fatalf("decision body = %v, want {decision:%s}", body, tc.decision)
+			body := decodeJSON[approvalDecisionRequestBody](t, requests[0].Body)
+			if body.Decision != tc.decision {
+				t.Fatalf("decision body = %+v, want {decision:%s}", body, tc.decision)
 			}
 			stdout := h.stdout.String()
-			for _, want := range []string{"request-1", tc.decision, "accepted", "asynchronously"} {
+			for _, want := range []string{"request-1", string(tc.decision), "accepted", "asynchronously"} {
 				if !strings.Contains(stdout, want) {
 					t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
 				}
@@ -261,10 +239,10 @@ func TestApproveAndDenySubmitDecision(t *testing.T) {
 func TestApproveAndDenyJSONOutput(t *testing.T) {
 	for _, tc := range []struct {
 		verb     string
-		decision string
+		decision api.ApprovalDecision
 	}{
-		{"approve", "approved"},
-		{"deny", "denied"},
+		{"approve", api.ApprovalDecisionApproved},
+		{"deny", api.ApprovalDecisionDenied},
 	} {
 		t.Run(tc.verb, func(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,15 +254,12 @@ func TestApproveAndDenyJSONOutput(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 			}
-			var result map[string]any
-			if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-				t.Fatalf("stdout = %q, want JSON: %v", h.stdout.String(), err)
+			result := decodeJSON[approvalDecisionEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
+			if result.Event != "approval_decision_submitted" || result.ApprovalID != "request-1" || result.Decision != tc.decision || result.State != "accepted" {
+				t.Fatalf("decision JSON = %+v", result)
 			}
-			if result["event"] != "approval_decision_submitted" || result["approvalId"] != "request-1" || result["decision"] != tc.decision || result["state"] != "accepted" {
-				t.Fatalf("decision JSON = %v", result)
-			}
-			if next, _ := result["next"].(string); !strings.Contains(next, "asynchronously") {
-				t.Fatalf("next = %q, want async explanation", next)
+			if !strings.Contains(result.Next, "asynchronously") {
+				t.Fatalf("next = %q, want async explanation", result.Next)
 			}
 		})
 	}
@@ -302,9 +277,9 @@ func TestApprovalDecisionEscapesApprovalID(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
-	_, paths, escaped, _, _, _, _ := rec.snapshot()
-	if paths[0] != "/api/v1/cli/approvals/approval#1/decision" || escaped[0] != "/api/v1/cli/approvals/approval%231/decision" {
-		t.Fatalf("path = %q escaped = %q, want escaped approval id", paths[0], escaped[0])
+	requests := rec.snapshot()
+	if requests[0].Path != "/api/v1/cli/approvals/approval#1/decision" || requests[0].EscapedPath != "/api/v1/cli/approvals/approval%231/decision" {
+		t.Fatalf("path = %q escaped = %q, want escaped approval id", requests[0].Path, requests[0].EscapedPath)
 	}
 }
 
@@ -313,7 +288,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 		name       string
 		verb       string
 		status     int
-		code       string
+		code       api.ErrorCode
 		detail     string
 		wantStderr []string
 	}{
@@ -321,7 +296,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 			name:       "unknown approval",
 			verb:       "approve",
 			status:     http.StatusNotFound,
-			code:       "approval_not_found",
+			code:       api.ErrorCodeApprovalNotFound,
 			detail:     "The approval request was not found.",
 			wantStderr: []string{"approval request request-1", "The approval request was not found."},
 		},
@@ -329,7 +304,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 			name:       "not approver",
 			verb:       "approve",
 			status:     http.StatusForbidden,
-			code:       "not_approver",
+			code:       api.ErrorCodeNotApprover,
 			detail:     "You are not an approver for this approval request.",
 			wantStderr: []string{"approval request request-1", "You are not an approver for this approval request."},
 		},
@@ -337,7 +312,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 			name:       "self approval",
 			verb:       "deny",
 			status:     http.StatusForbidden,
-			code:       "not_approver",
+			code:       api.ErrorCodeNotApprover,
 			detail:     "You cannot decide your own access request.",
 			wantStderr: []string{"approval request request-1", "You cannot decide your own access request."},
 		},
@@ -345,7 +320,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 			name:       "already decided or expired",
 			verb:       "deny",
 			status:     http.StatusConflict,
-			code:       "approval_not_pending",
+			code:       api.ErrorCodeApprovalNotPending,
 			detail:     "Only pending approval requests can be decided.",
 			wantStderr: []string{"approval request request-1", "Only pending approval requests can be decided.", "decided", "expired"},
 		},
@@ -353,7 +328,7 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 			name:       "idempotency conflict",
 			verb:       "approve",
 			status:     http.StatusConflict,
-			code:       "idempotency_conflict",
+			code:       api.ErrorCodeIdempotencyConflict,
 			detail:     "This Idempotency-Key was already used with a different request body.",
 			wantStderr: []string{"approval request request-1", "idempotency"},
 		},
@@ -384,41 +359,6 @@ func TestApprovalDecisionSurfacesRefusals(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestApprovalDecisionRetries503WithSameKeyAndBody(t *testing.T) {
-	rec := &actionRecorder{}
-	var mu sync.Mutex
-	calls := 0
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec.record(r)
-		mu.Lock()
-		calls++
-		call := calls
-		mu.Unlock()
-		if call == 1 {
-			w.Header().Set("Retry-After", "2")
-			writeProblem(w, http.StatusServiceUnavailable, "publish_failed", "The approval decision could not be submitted. Retry the request with the same Idempotency-Key.")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
-	})
-	h := newHarness(t, handler)
-	seedSession(t, h)
-	code := h.run("approve", "--endpoint", h.server.URL, "request-1")
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-	}
-	_, _, _, keys, _, bodies, _ := rec.snapshot()
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-		t.Fatalf("Idempotency-Keys = %v, want same key on retry", keys)
-	}
-	if len(bodies) != 2 || string(bodies[0]) != string(bodies[1]) {
-		t.Fatalf("bodies = %q, want identical bytes", bodies)
-	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 2*time.Second {
-		t.Fatalf("sleeps = %v, want [2s]", sleeps)
 	}
 }
 

@@ -3,6 +3,7 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JITGuard/jitguard-cli/internal/api"
 	"github.com/JITGuard/jitguard-cli/internal/cli"
 	"github.com/JITGuard/jitguard-cli/internal/credstore"
 )
@@ -31,80 +33,189 @@ func seedSession(t *testing.T, h *harness) {
 	}
 }
 
-func acceptedBody() map[string]any {
-	return map[string]any{"state": "accepted"}
+func acceptedBody() api.ActionAcceptedResponse {
+	return api.ActionAcceptedResponse{State: "accepted"}
+}
+
+type recordedRequest struct {
+	Method         string
+	Path           string
+	EscapedPath    string
+	Query          string
+	IdempotencyKey string
+	Authorization  string
+	Body           []byte
+	UserAgent      string
+	VersionHeader  string
 }
 
 type actionRecorder struct {
-	mu          sync.Mutex
-	methods     []string
-	paths       []string
-	escaped     []string
-	keys        []string
-	auths       []string
-	bodies      [][]byte
-	userAgents  []string
-	versionHdrs []string
-	queries     []string
+	mu       sync.Mutex
+	requests []recordedRequest
 }
 
-func (r *actionRecorder) record(rq *http.Request) []byte {
-	var body []byte
-	if rq.Body != nil {
-		buf := make([]byte, 0, 256)
-		tmp := make([]byte, 256)
-		for {
-			n, err := rq.Body.Read(tmp)
-			if n > 0 {
-				buf = append(buf, tmp[:n]...)
-			}
-			if err != nil {
-				break
-			}
-		}
-		body = buf
+func readRequestBody(r *http.Request) []byte {
+	if r.Body == nil {
+		return nil
 	}
+	body, _ := io.ReadAll(r.Body)
+	return body
+}
+
+func (r *actionRecorder) record(rq *http.Request) {
+	body := readRequestBody(rq)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.methods = append(r.methods, rq.Method)
-	r.paths = append(r.paths, rq.URL.Path)
-	r.escaped = append(r.escaped, rq.URL.EscapedPath())
-	r.keys = append(r.keys, rq.Header.Get("Idempotency-Key"))
-	r.auths = append(r.auths, rq.Header.Get("Authorization"))
-	r.bodies = append(r.bodies, body)
-	r.userAgents = append(r.userAgents, rq.Header.Get("User-Agent"))
-	r.versionHdrs = append(r.versionHdrs, rq.Header.Get("X-JitGuard-CLI-Version"))
-	r.queries = append(r.queries, rq.URL.RawQuery)
-	return body
+	r.requests = append(r.requests, recordedRequest{
+		Method:         rq.Method,
+		Path:           rq.URL.Path,
+		EscapedPath:    rq.URL.EscapedPath(),
+		Query:          rq.URL.RawQuery,
+		IdempotencyKey: rq.Header.Get("Idempotency-Key"),
+		Authorization:  rq.Header.Get("Authorization"),
+		Body:           body,
+		UserAgent:      rq.Header.Get("User-Agent"),
+		VersionHeader:  rq.Header.Get("X-JitGuard-CLI-Version"),
+	})
 }
 
 func (r *actionRecorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.methods)
+	return len(r.requests)
 }
 
-func (r *actionRecorder) snapshot() (methods, paths, escaped, keys, auths []string, bodies [][]byte, queries []string) {
+func (r *actionRecorder) snapshot() []recordedRequest {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	copySlice := func(in []string) []string { return append([]string(nil), in...) }
-	copyBodies := func(in [][]byte) [][]byte {
-		out := make([][]byte, len(in))
-		for i := range in {
-			out[i] = append([]byte(nil), in[i]...)
-		}
-		return out
+	out := make([]recordedRequest, len(r.requests))
+	for i, request := range r.requests {
+		request.Body = append([]byte(nil), request.Body...)
+		out[i] = request
 	}
-	return copySlice(r.methods), copySlice(r.paths), copySlice(r.escaped), copySlice(r.keys), copySlice(r.auths), copyBodies(r.bodies), copySlice(r.queries)
+	return out
 }
 
-func decodeJSONBody(t *testing.T, body []byte) map[string]any {
+func decodeJSON[T any](t *testing.T, body []byte) T {
 	t.Helper()
-	var decoded map[string]any
+	var decoded T
 	if err := json.Unmarshal(body, &decoded); err != nil {
-		t.Fatalf("request body %q is not JSON: %v", string(body), err)
+		t.Fatalf("could not decode JSON %q: %v", string(body), err)
 	}
 	return decoded
+}
+
+type extendRequestBody struct {
+	ExtraDurationSeconds int `json:"extraDurationSeconds"`
+}
+
+type approvalDecisionRequestBody struct {
+	Decision api.ApprovalDecision `json:"decision"`
+}
+
+type refreshTokenRequest struct {
+	GrantType    string `json:"grantType"`
+	RefreshToken string `json:"refreshToken"`
+}
+
+type extendEvent struct {
+	Event                string `json:"event"`
+	PromotionID          string `json:"promotionId"`
+	ExtraDurationSeconds int    `json:"extraDurationSeconds"`
+	State                string `json:"state"`
+	Next                 string `json:"next"`
+}
+
+type endEvent struct {
+	Event       string `json:"event"`
+	PromotionID string `json:"promotionId"`
+	State       string `json:"state"`
+	Next        string `json:"next"`
+}
+
+func assertSameKeyAndBody(t *testing.T, requests []recordedRequest, wantKey, wantBody string) {
+	t.Helper()
+	if len(requests) == 0 {
+		t.Fatal("no requests recorded")
+	}
+	if wantKey == "" {
+		t.Fatal("wantKey must not be empty")
+	}
+	wantBodyBytes := []byte(wantBody)
+	for i, request := range requests {
+		if request.IdempotencyKey != wantKey {
+			t.Fatalf("request %d Idempotency-Key = %q, want %q", i, request.IdempotencyKey, wantKey)
+		}
+		if string(request.Body) != string(wantBodyBytes) {
+			t.Fatalf("request %d body = %q, want %q", i, request.Body, wantBody)
+		}
+	}
+}
+
+func activePromotionItem(promotionID, accountName, permissionSetName, expiresAt string) api.RequestSummary {
+	return api.RequestSummary{
+		AccessRequestID: "AR#" + promotionID,
+		RequesterEmail:  "ada@example.com",
+		PromotedEmail:   "ada@example.com",
+		AccountPermissionSet: api.AccountPermissionSet{
+			AccountID:         "267047063437",
+			AccountName:       accountName,
+			PermissionSetArn:  "arn:aws:sso:::permissionSet/ssoins-itest/ps-" + permissionSetName,
+			PermissionSetName: permissionSetName,
+		},
+		RequestedAt:     "2026-12-01T09:00:00.000Z",
+		DurationSeconds: 3600,
+		Reason:          "incident",
+		State:           "approved",
+		DisplayState:    "granted",
+		Promotion: &api.RequestPromotion{
+			PromotionID: promotionID,
+			Status:      "active",
+			StartedAt:   "2026-12-01T09:00:05.000Z",
+			ExpiresAt:   expiresAt,
+		},
+	}
+}
+
+func completedPromotionItem(promotionID string) api.RequestSummary {
+	item := activePromotionItem(promotionID, "old-account", "ReadOnly", "2026-11-01T09:00:00.000Z")
+	item.Promotion = &api.RequestPromotion{
+		PromotionID: promotionID,
+		Status:      "completed",
+		StartedAt:   "2026-10-01T09:00:00.000Z",
+		ExpiresAt:   "2026-10-01T10:00:00.000Z",
+		EndedAt:     "2026-10-01T09:30:00.000Z",
+	}
+	return item
+}
+
+func requestsPage(items ...api.RequestSummary) api.RequestsPage {
+	if items == nil {
+		items = []api.RequestSummary{}
+	}
+	return api.RequestsPage{Items: items, NextCursor: nil}
+}
+
+func requestsPageWithCursor(cursor string, items ...api.RequestSummary) api.RequestsPage {
+	if items == nil {
+		items = []api.RequestSummary{}
+	}
+	return api.RequestsPage{Items: items, NextCursor: &cursor}
+}
+
+func closeConnection(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		t.Error("response writer does not support hijacking")
+		return
+	}
+	conn, _, err := hijacker.Hijack()
+	if err != nil {
+		t.Errorf("Hijack() error = %v", err)
+		return
+	}
+	_ = conn.Close()
 }
 
 func TestExtendExplicitPromotionAcceptsDurationSyntax(t *testing.T) {
@@ -136,22 +247,22 @@ func TestExtendExplicitPromotionAcceptsDurationSyntax(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 			}
-			methods, paths, escaped, keys, auths, bodies, _ := rec.snapshot()
-			if len(methods) != 1 || methods[0] != http.MethodPost {
-				t.Fatalf("methods = %v, want one POST", methods)
+			requests := rec.snapshot()
+			if len(requests) != 1 || requests[0].Method != http.MethodPost {
+				t.Fatalf("requests = %+v, want one POST", requests)
 			}
-			if paths[0] != "/api/v1/cli/promotions/promo-1/extend" || escaped[0] != "/api/v1/cli/promotions/promo-1/extend" {
-				t.Fatalf("path = %q escaped = %q, want extend endpoint", paths[0], escaped[0])
+			if requests[0].Path != "/api/v1/cli/promotions/promo-1/extend" || requests[0].EscapedPath != "/api/v1/cli/promotions/promo-1/extend" {
+				t.Fatalf("path = %q escaped = %q, want extend endpoint", requests[0].Path, requests[0].EscapedPath)
 			}
-			if auths[0] != "Bearer "+testAccess {
-				t.Fatalf("Authorization = %q, want Bearer access token", auths[0])
+			if requests[0].Authorization != "Bearer "+testAccess {
+				t.Fatalf("Authorization = %q, want Bearer access token", requests[0].Authorization)
 			}
-			if keys[0] == "" || len(keys[0]) > 256 {
-				t.Fatalf("Idempotency-Key = %q, want 1-256 characters", keys[0])
+			if requests[0].IdempotencyKey == "" || len(requests[0].IdempotencyKey) > 256 {
+				t.Fatalf("Idempotency-Key = %q, want 1-256 characters", requests[0].IdempotencyKey)
 			}
-			body := decodeJSONBody(t, bodies[0])
-			if len(body) != 1 || body["extraDurationSeconds"] != float64(tc.seconds) {
-				t.Fatalf("request body = %v, want {extraDurationSeconds: %d}", body, tc.seconds)
+			body := decodeJSON[extendRequestBody](t, requests[0].Body)
+			if body.ExtraDurationSeconds != tc.seconds {
+				t.Fatalf("request body = %+v, want %d seconds", body, tc.seconds)
 			}
 			stdout := h.stdout.String()
 			for _, want := range []string{"promo-1", "accepted", "asynchronously"} {
@@ -178,80 +289,59 @@ func TestExtendJSONOutput(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-		t.Fatalf("stdout = %q, want JSON object: %v", h.stdout.String(), err)
+	result := decodeJSON[extendEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
+	if result.Event != "promotion_extend_requested" {
+		t.Fatalf("event = %q, want promotion_extend_requested", result.Event)
 	}
-	if result["event"] != "promotion_extend_requested" {
-		t.Fatalf("event = %v, want promotion_extend_requested", result["event"])
+	if result.PromotionID != "promo-1" || result.ExtraDurationSeconds != 7200 || result.State != "accepted" {
+		t.Fatalf("extend JSON = %+v", result)
 	}
-	if result["promotionId"] != "promo-1" || result["extraDurationSeconds"] != float64(7200) || result["state"] != "accepted" {
-		t.Fatalf("extend JSON = %v", result)
-	}
-	if next, _ := result["next"].(string); !strings.Contains(next, "asynchronously") {
-		t.Fatalf("next = %q, want async explanation", next)
+	if !strings.Contains(result.Next, "asynchronously") {
+		t.Fatalf("next = %q, want async explanation", result.Next)
 	}
 	if h.stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", h.stderr.String())
 	}
 }
 
-func writeProblemWithExtras(w http.ResponseWriter, status int, code, detail string, extras map[string]any) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	body := map[string]any{
-		"type":      "https://api.jitguard.com/problems/test",
-		"title":     http.StatusText(status),
-		"status":    status,
-		"detail":    detail,
-		"error":     code,
-		"requestId": "req-test",
-	}
-	for k, v := range extras {
-		body[k] = v
-	}
-	_ = json.NewEncoder(w).Encode(body)
-}
-
 func TestExtendSurfacesEngineAndValidationRefusals(t *testing.T) {
 	cases := []struct {
-		name       string
-		status     int
-		code       string
-		detail     string
-		extras     map[string]any
-		wantStderr []string
+		name                    string
+		status                  int
+		code                    api.ErrorCode
+		detail                  string
+		maxDurationSeconds      int
+		maxExtraDurationSeconds int
+		wantStderr              []string
 	}{
 		{
 			name:       "not owner",
 			status:     http.StatusForbidden,
-			code:       "not_owner",
+			code:       api.ErrorCodeNotOwner,
 			detail:     "You can only extend promotions you own.",
 			wantStderr: []string{"cannot extend Promotion promo-1", "You can only extend promotions you own."},
 		},
 		{
 			name:       "unknown or foreign id",
 			status:     http.StatusNotFound,
-			code:       "promotion_not_found",
+			code:       api.ErrorCodePromotionNotFound,
 			detail:     "The promotion was not found.",
 			wantStderr: []string{"cannot extend Promotion promo-1", "The promotion was not found."},
 		},
 		{
 			name:       "not active",
 			status:     http.StatusConflict,
-			code:       "promotion_not_active",
+			code:       api.ErrorCodePromotionNotActive,
 			detail:     "Only active promotions can be extended.",
 			wantStderr: []string{"cannot extend Promotion promo-1", "Only active promotions can be extended."},
 		},
 		{
-			name:   "duration exceeded",
-			status: http.StatusBadRequest,
-			code:   "duration_exceeded",
-			detail: "The extension would exceed the 48-hour maximum promotion duration.",
-			extras: map[string]any{
-				"maxDurationSeconds":      172800,
-				"maxExtraDurationSeconds": 3600,
-			},
+			name:                    "duration exceeded",
+			status:                  http.StatusBadRequest,
+			code:                    api.ErrorCodeDurationExceeded,
+			detail:                  "The extension would exceed the 48-hour maximum promotion duration.",
+			maxDurationSeconds:      172800,
+			maxExtraDurationSeconds: 3600,
 			wantStderr: []string{
 				"cannot extend Promotion promo-1",
 				"The extension would exceed the 48-hour maximum promotion duration.",
@@ -265,7 +355,10 @@ func TestExtendSurfacesEngineAndValidationRefusals(t *testing.T) {
 			rec := &actionRecorder{}
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rec.record(r)
-				writeProblemWithExtras(w, tc.status, tc.code, tc.detail, tc.extras)
+				problem := testProblem(tc.status, tc.code, tc.detail)
+				problem.MaxDurationSeconds = tc.maxDurationSeconds
+				problem.MaxExtraDurationSeconds = tc.maxExtraDurationSeconds
+				writeProblemResponse(w, problem)
 			})
 			h := newHarness(t, handler)
 			seedSession(t, h)
@@ -289,175 +382,232 @@ func TestExtendSurfacesEngineAndValidationRefusals(t *testing.T) {
 	}
 }
 
-func TestExtendRetriesTransientFailuresWithSameKeyAndBody(t *testing.T) {
-	t.Run("503 publish_failed then accepted", func(t *testing.T) {
-		rec := &actionRecorder{}
-		var mu sync.Mutex
-		calls := 0
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.record(r)
-			mu.Lock()
-			calls++
-			call := calls
-			mu.Unlock()
-			if call == 1 {
-				w.Header().Set("Retry-After", "2")
-				writeProblem(w, http.StatusServiceUnavailable, "publish_failed", "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.")
-				return
+func TestActionsRetryTransientFailuresWithSameKeyAndBody(t *testing.T) {
+	cases := []struct {
+		name          string
+		args          []string
+		key           string
+		status        int
+		code          api.ErrorCode
+		detail        string
+		retryAfter    string
+		transportFail bool
+		wantBody      string
+		wantSleep     time.Duration
+	}{
+		{
+			name:       "extend 503 publish_failed",
+			args:       []string{"extend", "promo-1", "2h"},
+			key:        "key-extend-503",
+			status:     http.StatusServiceUnavailable,
+			code:       api.ErrorCodePublishFailed,
+			detail:     "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.",
+			retryAfter: "2",
+			wantBody:   `{"extraDurationSeconds":7200}`,
+			wantSleep:  2 * time.Second,
+		},
+		{
+			name:       "end 503 publish_failed",
+			args:       []string{"end", "promo-1"},
+			key:        "key-end-503",
+			status:     http.StatusServiceUnavailable,
+			code:       api.ErrorCodePublishFailed,
+			detail:     "The promotion end request could not be submitted. Retry the request with the same Idempotency-Key.",
+			retryAfter: "1",
+			wantBody:   "",
+			wantSleep:  time.Second,
+		},
+		{
+			name:       "approve 503 publish_failed",
+			args:       []string{"approve", "request-1"},
+			key:        "key-approve-503",
+			status:     http.StatusServiceUnavailable,
+			code:       api.ErrorCodePublishFailed,
+			detail:     "The approval decision could not be submitted. Retry the request with the same Idempotency-Key.",
+			retryAfter: "2",
+			wantBody:   `{"decision":"approved"}`,
+			wantSleep:  2 * time.Second,
+		},
+		{
+			name:      "end 503 without Retry-After uses backoff",
+			args:      []string{"end", "promo-1"},
+			key:       "key-end-503-backoff",
+			status:    http.StatusServiceUnavailable,
+			code:      api.ErrorCodePublishFailed,
+			detail:    "The promotion end request could not be submitted. Retry the request with the same Idempotency-Key.",
+			wantBody:  "",
+			wantSleep: time.Second,
+		},
+		{
+			name:       "extend 409 idempotency_in_progress",
+			args:       []string{"extend", "promo-1", "2h"},
+			key:        "key-extend-409",
+			status:     http.StatusConflict,
+			code:       api.ErrorCodeIdempotencyInProgress,
+			detail:     "A request with this Idempotency-Key is still in progress. Retry shortly.",
+			retryAfter: "1",
+			wantBody:   `{"extraDurationSeconds":7200}`,
+			wantSleep:  time.Second,
+		},
+		{
+			name:          "extend transport failure",
+			args:          []string{"extend", "promo-1", "2h"},
+			key:           "key-extend-transport",
+			transportFail: true,
+			wantBody:      `{"extraDurationSeconds":7200}`,
+			wantSleep:     time.Second,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &actionRecorder{}
+			var mu sync.Mutex
+			calls := 0
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rec.record(r)
+				mu.Lock()
+				calls++
+				call := calls
+				mu.Unlock()
+				if call == 1 {
+					if tc.transportFail {
+						closeConnection(t, w)
+						return
+					}
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					writeProblem(w, tc.status, tc.code, tc.detail)
+					return
+				}
+				writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
+			})
+			h := newHarness(t, handler)
+			h.keys.set(tc.key)
+			seedSession(t, h)
+			args := append(append([]string{}, tc.args...), "--endpoint", h.server.URL)
+			code := h.run(args...)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 			}
-			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
+			requests := rec.snapshot()
+			if len(requests) != 2 {
+				t.Fatalf("server calls = %d, want 2", len(requests))
+			}
+			assertSameKeyAndBody(t, requests, tc.key, tc.wantBody)
+			sleeps := h.sleeper.durations()
+			if len(sleeps) != 1 || sleeps[0] != tc.wantSleep {
+				t.Fatalf("sleeps = %v, want [%v]", sleeps, tc.wantSleep)
+			}
 		})
-		h := newHarness(t, handler)
-		seedSession(t, h)
-		code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		_, _, _, keys, _, bodies, _ := rec.snapshot()
-		if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-			t.Fatalf("Idempotency-Keys = %v, want same non-empty key on retry", keys)
-		}
-		if len(bodies) != 2 || string(bodies[0]) != string(bodies[1]) {
-			t.Fatalf("bodies = %q, want identical bytes on retry", bodies)
-		}
-		if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != 2*time.Second {
-			t.Fatalf("sleeps = %v, want [2s] from Retry-After", sleeps)
-		}
-	})
+	}
+}
 
-	t.Run("409 idempotency_in_progress then accepted", func(t *testing.T) {
-		rec := &actionRecorder{}
-		var mu sync.Mutex
-		calls := 0
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.record(r)
-			mu.Lock()
-			calls++
-			call := calls
-			mu.Unlock()
-			if call == 1 {
+func TestActionsBoundPersistent503Retries(t *testing.T) {
+	cases := []struct {
+		name   string
+		args   []string
+		key    string
+		body   string
+		detail string
+	}{
+		{
+			name:   "extend",
+			args:   []string{"extend", "promo-1", "2h"},
+			key:    "key-extend-bounded",
+			body:   `{"extraDurationSeconds":7200}`,
+			detail: "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.",
+		},
+		{
+			name:   "end",
+			args:   []string{"end", "promo-1"},
+			key:    "key-end-bounded",
+			body:   "",
+			detail: "The promotion end request could not be submitted. Retry the request with the same Idempotency-Key.",
+		},
+		{
+			name:   "approve",
+			args:   []string{"approve", "request-1"},
+			key:    "key-approve-bounded",
+			body:   `{"decision":"approved"}`,
+			detail: "The approval decision could not be submitted. Retry the request with the same Idempotency-Key.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &actionRecorder{}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rec.record(r)
 				w.Header().Set("Retry-After", "1")
-				writeProblem(w, http.StatusConflict, "idempotency_in_progress", "A request with this Idempotency-Key is still in progress. Retry shortly.")
-				return
+				writeProblem(w, http.StatusServiceUnavailable, api.ErrorCodePublishFailed, tc.detail)
+			})
+			h := newHarness(t, handler)
+			h.keys.set(tc.key)
+			seedSession(t, h)
+			args := append(append([]string{}, tc.args...), "--endpoint", h.server.URL)
+			code := h.run(args...)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
 			}
-			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
-		})
-		h := newHarness(t, handler)
-		seedSession(t, h)
-		code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		_, _, _, keys, _, bodies, _ := rec.snapshot()
-		if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-			t.Fatalf("Idempotency-Keys = %v, want same non-empty key on retry", keys)
-		}
-		if len(bodies) != 2 || string(bodies[0]) != string(bodies[1]) {
-			t.Fatalf("bodies = %q, want identical bytes on retry", bodies)
-		}
-		if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != time.Second {
-			t.Fatalf("sleeps = %v, want [1s] from Retry-After", sleeps)
-		}
-	})
-
-	t.Run("transport failure then accepted", func(t *testing.T) {
-		rec := &actionRecorder{}
-		var mu sync.Mutex
-		calls := 0
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.record(r)
-			mu.Lock()
-			calls++
-			call := calls
-			mu.Unlock()
-			if call == 1 {
-				hijacker, ok := w.(http.Hijacker)
-				if !ok {
-					t.Error("response writer does not support hijacking")
-					return
+			requests := rec.snapshot()
+			if len(requests) != 4 {
+				t.Fatalf("server calls = %d, want 4 bounded attempts", len(requests))
+			}
+			assertSameKeyAndBody(t, requests, tc.key, tc.body)
+			sleeps := h.sleeper.durations()
+			if len(sleeps) != 3 {
+				t.Fatalf("sleeps = %v, want 3 bounded backoffs", sleeps)
+			}
+			for i, sleep := range sleeps {
+				if sleep != time.Second {
+					t.Fatalf("sleeps[%d] = %v, want 1s from Retry-After", i, sleep)
 				}
-				conn, _, err := hijacker.Hijack()
-				if err != nil {
-					t.Errorf("Hijack() error = %v", err)
-					return
-				}
-				_ = conn.Close()
-				return
 			}
-			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
+			stderr := h.stderr.String()
+			if !strings.Contains(stderr, tc.detail) || !strings.Contains(stderr, "4 attempts") {
+				t.Fatalf("stderr = %q, want bounded failure detail", stderr)
+			}
 		})
-		h := newHarness(t, handler)
-		seedSession(t, h)
-		code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-		}
-		_, _, _, keys, _, bodies, _ := rec.snapshot()
-		if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-			t.Fatalf("Idempotency-Keys = %v, want same non-empty key on retry", keys)
-		}
-		if len(bodies) != 2 || string(bodies[0]) != string(bodies[1]) {
-			t.Fatalf("bodies = %q, want identical bytes on retry", bodies)
-		}
-		if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] <= 0 {
-			t.Fatalf("sleeps = %v, want one positive backoff", sleeps)
-		}
-	})
+	}
+}
 
-	t.Run("persistent 503 is bounded", func(t *testing.T) {
-		rec := &actionRecorder{}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.record(r)
-			w.Header().Set("Retry-After", "1")
-			writeProblem(w, http.StatusServiceUnavailable, "publish_failed", "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.")
-		})
-		h := newHarness(t, handler)
-		seedSession(t, h)
-		code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if rec.count() != 4 {
-			t.Fatalf("server calls = %d, want 4 bounded attempts", rec.count())
-		}
-		_, _, _, keys, _, bodies, _ := rec.snapshot()
-		for i := range keys {
-			if keys[i] == "" || keys[i] != keys[0] {
-				t.Fatalf("Idempotency-Keys = %v, want same key on every attempt", keys)
+func TestActionsDoNotRetryIdempotencyConflict(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		key  string
+	}{
+		{"extend", []string{"extend", "promo-1", "2h"}, "key-extend-conflict"},
+		{"end", []string{"end", "promo-1"}, "key-end-conflict"},
+		{"approve", []string{"approve", "request-1"}, "key-approve-conflict"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &actionRecorder{}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rec.record(r)
+				writeProblem(w, http.StatusConflict, api.ErrorCodeIdempotencyConflict, "This Idempotency-Key was already used with a different request body.")
+			})
+			h := newHarness(t, handler)
+			h.keys.set(tc.key)
+			seedSession(t, h)
+			args := append(append([]string{}, tc.args...), "--endpoint", h.server.URL)
+			code := h.run(args...)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
 			}
-			if string(bodies[i]) != string(bodies[0]) {
-				t.Fatalf("bodies[%d] = %q, want identical bytes", i, bodies[i])
+			if rec.count() != 1 {
+				t.Fatalf("server calls = %d, want 1 (no retry on conflict)", rec.count())
 			}
-		}
-		if sleeps := h.sleeper.durations(); len(sleeps) != 3 {
-			t.Fatalf("sleeps = %v, want 3 bounded backoffs", sleeps)
-		}
-		stderr := h.stderr.String()
-		if !strings.Contains(stderr, "The promotion extension could not be submitted.") || !strings.Contains(stderr, "4 attempts") {
-			t.Fatalf("stderr = %q, want bounded failure detail", stderr)
-		}
-	})
-
-	t.Run("idempotency_conflict is not retried", func(t *testing.T) {
-		rec := &actionRecorder{}
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.record(r)
-			writeProblem(w, http.StatusConflict, "idempotency_conflict", "This Idempotency-Key was already used with a different request body.")
+			if len(h.sleeper.durations()) != 0 {
+				t.Fatalf("sleeps = %v, want none", h.sleeper.durations())
+			}
+			stderr := strings.ToLower(h.stderr.String())
+			if !strings.Contains(stderr, "conflict") || !strings.Contains(stderr, "idempotency") {
+				t.Fatalf("stderr = %q, want clear idempotency conflict error", h.stderr.String())
+			}
 		})
-		h := newHarness(t, handler)
-		seedSession(t, h)
-		code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
-		}
-		if rec.count() != 1 {
-			t.Fatalf("server calls = %d, want 1 (no retry on conflict)", rec.count())
-		}
-		stderr := strings.ToLower(h.stderr.String())
-		if !strings.Contains(stderr, "conflict") || !strings.Contains(stderr, "idempotency") {
-			t.Fatalf("stderr = %q, want clear idempotency conflict error", h.stderr.String())
-		}
-	})
+	}
 }
 
 func TestExtendUsesFreshIdempotencyKeyPerAction(t *testing.T) {
@@ -467,15 +617,33 @@ func TestExtendUsesFreshIdempotencyKeyPerAction(t *testing.T) {
 		writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 	})
 	h := newHarness(t, handler)
+	h.keys.set("key-action-1", "key-action-2")
 	seedSession(t, h)
 	for range 2 {
 		if code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h"); code != 0 {
 			t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 		}
 	}
-	_, _, _, keys, _, _, _ := rec.snapshot()
-	if len(keys) != 2 || keys[0] == "" || keys[1] == "" || keys[0] == keys[1] {
-		t.Fatalf("Idempotency-Keys = %v, want distinct keys for separate actions", keys)
+	requests := rec.snapshot()
+	if len(requests) != 2 || requests[0].IdempotencyKey != "key-action-1" || requests[1].IdempotencyKey != "key-action-2" {
+		t.Fatalf("requests = %+v, want injected distinct keys per action", requests)
+	}
+}
+
+func TestExtendFailsBeforeAPICallWhenKeyGenerationFails(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("server must not be called when key generation fails: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	})
+	h := newHarness(t, handler)
+	h.keys.fail(errors.New("entropy source unavailable"))
+	seedSession(t, h)
+	code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "entropy source unavailable") {
+		t.Fatalf("stderr = %q, want key generation failure", h.stderr.String())
 	}
 }
 
@@ -510,9 +678,7 @@ func TestExtendRejectsInvalidDurationsAndArguments(t *testing.T) {
 			})
 			h := newHarness(t, handler)
 			seedSession(t, h)
-			full := append([]string{}, args...)
-			full = append(full, "--endpoint", h.server.URL)
-			code := h.run(full...)
+			code := h.run(append(append([]string{}, args...), "--endpoint", h.server.URL)...)
 			if code != 2 {
 				t.Fatalf("exit code = %d, want 2; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 			}
@@ -535,21 +701,21 @@ func TestEndExplicitPromotion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	methods, paths, escaped, keys, auths, bodies, _ := rec.snapshot()
-	if len(methods) != 1 || methods[0] != http.MethodPost {
-		t.Fatalf("methods = %v, want one POST", methods)
+	requests := rec.snapshot()
+	if len(requests) != 1 || requests[0].Method != http.MethodPost {
+		t.Fatalf("requests = %+v, want one POST", requests)
 	}
-	if paths[0] != "/api/v1/cli/promotions/GRANT#42/end" || escaped[0] != "/api/v1/cli/promotions/GRANT%2342/end" {
-		t.Fatalf("path = %q escaped = %q, want escaped end endpoint", paths[0], escaped[0])
+	if requests[0].Path != "/api/v1/cli/promotions/GRANT#42/end" || requests[0].EscapedPath != "/api/v1/cli/promotions/GRANT%2342/end" {
+		t.Fatalf("path = %q escaped = %q, want escaped end endpoint", requests[0].Path, requests[0].EscapedPath)
 	}
-	if auths[0] != "Bearer "+testAccess {
-		t.Fatalf("Authorization = %q, want bearer token", auths[0])
+	if requests[0].Authorization != "Bearer "+testAccess {
+		t.Fatalf("Authorization = %q, want bearer token", requests[0].Authorization)
 	}
-	if keys[0] == "" || len(keys[0]) > 256 {
-		t.Fatalf("Idempotency-Key = %q, want 1-256 characters", keys[0])
+	if requests[0].IdempotencyKey == "" || len(requests[0].IdempotencyKey) > 256 {
+		t.Fatalf("Idempotency-Key = %q, want 1-256 characters", requests[0].IdempotencyKey)
 	}
-	if len(bodies[0]) != 0 {
-		t.Fatalf("end request body = %q, want empty", string(bodies[0]))
+	if len(requests[0].Body) != 0 {
+		t.Fatalf("end request body = %q, want empty", requests[0].Body)
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{"GRANT#42", "accepted", "asynchronously"} {
@@ -572,15 +738,12 @@ func TestEndJSONOutput(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-		t.Fatalf("stdout = %q, want JSON: %v", h.stdout.String(), err)
+	result := decodeJSON[endEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
+	if result.Event != "promotion_end_requested" || result.PromotionID != "promo-1" || result.State != "accepted" {
+		t.Fatalf("end JSON = %+v", result)
 	}
-	if result["event"] != "promotion_end_requested" || result["promotionId"] != "promo-1" || result["state"] != "accepted" {
-		t.Fatalf("end JSON = %v", result)
-	}
-	if next, _ := result["next"].(string); !strings.Contains(next, "asynchronously") {
-		t.Fatalf("next = %q, want async explanation", next)
+	if !strings.Contains(result.Next, "asynchronously") {
+		t.Fatalf("next = %q, want async explanation", result.Next)
 	}
 }
 
@@ -588,12 +751,12 @@ func TestEndSurfacesEngineRefusals(t *testing.T) {
 	cases := []struct {
 		name   string
 		status int
-		code   string
+		code   api.ErrorCode
 		detail string
 	}{
-		{"not owner", http.StatusForbidden, "not_owner", "You can only end promotions you own."},
-		{"unknown or foreign id", http.StatusNotFound, "promotion_not_found", "The promotion was not found."},
-		{"not active", http.StatusConflict, "promotion_not_active", "Only active promotions can be ended."},
+		{"not owner", http.StatusForbidden, api.ErrorCodeNotOwner, "You can only end promotions you own."},
+		{"unknown or foreign id", http.StatusNotFound, api.ErrorCodePromotionNotFound, "The promotion was not found."},
+		{"not active", http.StatusConflict, api.ErrorCodePromotionNotActive, "Only active promotions can be ended."},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -619,91 +782,17 @@ func TestEndSurfacesEngineRefusals(t *testing.T) {
 	}
 }
 
-func TestEndRetries503WithSameKey(t *testing.T) {
-	rec := &actionRecorder{}
-	var mu sync.Mutex
-	calls := 0
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec.record(r)
-		mu.Lock()
-		calls++
-		call := calls
-		mu.Unlock()
-		if call == 1 {
-			w.Header().Set("Retry-After", "1")
-			writeProblem(w, http.StatusServiceUnavailable, "publish_failed", "The promotion end request could not be submitted. Retry the request with the same Idempotency-Key.")
-			return
-		}
-		writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
-	})
-	h := newHarness(t, handler)
-	seedSession(t, h)
-	code := h.run("end", "--endpoint", h.server.URL, "promo-1")
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
-	}
-	_, _, _, keys, _, bodies, _ := rec.snapshot()
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-		t.Fatalf("Idempotency-Keys = %v, want same key on retry", keys)
-	}
-	if string(bodies[0]) != string(bodies[1]) {
-		t.Fatalf("bodies = %q, want identical bytes", bodies)
-	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 1 || sleeps[0] != time.Second {
-		t.Fatalf("sleeps = %v, want [1s]", sleeps)
-	}
-}
-
-func activePromotionItem(promotionID, accountName, permissionSetName, expiresAt string) map[string]any {
-	return map[string]any{
-		"accessRequestId":   "AR#" + promotionID,
-		"requesterEmail":    "ada@example.com",
-		"promotedEmail":     "ada@example.com",
-		"accountId":         "267047063437",
-		"accountName":       accountName,
-		"permissionSetArn":  "arn:aws:sso:::permissionSet/ssoins-itest/ps-" + permissionSetName,
-		"permissionSetName": permissionSetName,
-		"requestedAt":       "2026-12-01T09:00:00.000Z",
-		"durationSeconds":   3600,
-		"reason":            "incident",
-		"state":             "approved",
-		"displayState":      "granted",
-		"promotion": map[string]any{
-			"promotionId": promotionID,
-			"status":      "active",
-			"startedAt":   "2026-12-01T09:00:05.000Z",
-			"expiresAt":   expiresAt,
-		},
-	}
-}
-
-func completedPromotionItem(promotionID string) map[string]any {
-	item := activePromotionItem(promotionID, "old-account", "ReadOnly", "2026-11-01T09:00:00.000Z")
-	item["displayState"] = "granted"
-	item["promotion"] = map[string]any{
-		"promotionId": promotionID,
-		"status":      "completed",
-		"startedAt":   "2026-10-01T09:00:00.000Z",
-		"expiresAt":   "2026-10-01T10:00:00.000Z",
-		"endedAt":     "2026-10-01T09:30:00.000Z",
-	}
-	return item
-}
-
 func TestExtendPickerSelectsActivePromotionAndPromptsDuration(t *testing.T) {
 	rec := &actionRecorder{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.record(r)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items": []any{
-					activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
-					completedPromotionItem("promo-9"),
-					activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z"),
-				},
-				"nextCursor": nil,
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPage(
+				activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+				completedPromotionItem("promo-9"),
+				activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-2/extend":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -712,29 +801,30 @@ func TestExtendPickerSelectsActivePromotionAndPromptsDuration(t *testing.T) {
 	})
 	h := newHarness(t, handler)
 	seedSession(t, h)
+	h.keys.set("key-picker-extend")
 	h.deps.Stdin = strings.NewReader("2\n30m\n")
 	h.deps.IsTTY = func(io.Reader) bool { return true }
 	code := h.run("extend", "--endpoint", h.server.URL)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	methods, paths, _, _, _, bodies, queries := rec.snapshot()
-	if len(methods) != 2 || methods[0] != http.MethodGet || methods[1] != http.MethodPost {
-		t.Fatalf("requests = %v %v, want GET then POST", methods, paths)
+	requests := rec.snapshot()
+	if len(requests) != 2 || requests[0].Method != http.MethodGet || requests[1].Method != http.MethodPost {
+		t.Fatalf("requests = %+v, want GET then POST", requests)
 	}
-	if paths[0] != "/api/v1/cli/requests" || paths[1] != "/api/v1/cli/promotions/promo-2/extend" {
-		t.Fatalf("paths = %v", paths)
+	if requests[0].Path != "/api/v1/cli/requests" || requests[1].Path != "/api/v1/cli/promotions/promo-2/extend" {
+		t.Fatalf("paths = %q, %q", requests[0].Path, requests[1].Path)
 	}
-	query, err := url.ParseQuery(queries[0])
+	query, err := url.ParseQuery(requests[0].Query)
 	if err != nil {
-		t.Fatalf("parse query %q: %v", queries[0], err)
+		t.Fatalf("parse query %q: %v", requests[0].Query, err)
 	}
 	if query.Get("status") != "active" {
-		t.Fatalf("requests query = %q, want status=active", queries[0])
+		t.Fatalf("requests query = %q, want status=active", requests[0].Query)
 	}
-	body := decodeJSONBody(t, bodies[1])
-	if body["extraDurationSeconds"] != float64(1800) {
-		t.Fatalf("extend body = %v, want 1800 seconds", body)
+	body := decodeJSON[extendRequestBody](t, requests[1].Body)
+	if body.ExtraDurationSeconds != 1800 {
+		t.Fatalf("extend body = %+v, want 1800 seconds", body)
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{"promo-1", "promo-2", "Extension requested for Promotion promo-2", "+30m"} {
@@ -756,12 +846,9 @@ func TestEndPickerSelectsActivePromotion(t *testing.T) {
 		rec.record(r)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items": []any{
-					activePromotionItem("promo-3", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
-				},
-				"nextCursor": nil,
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPage(
+				activePromotionItem("promo-3", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-3/end":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -776,12 +863,12 @@ func TestEndPickerSelectsActivePromotion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	methods, paths, _, _, _, bodies, _ := rec.snapshot()
-	if len(methods) != 2 || methods[0] != http.MethodGet || methods[1] != http.MethodPost {
-		t.Fatalf("requests = %v %v, want GET then POST", methods, paths)
+	requests := rec.snapshot()
+	if len(requests) != 2 || requests[0].Method != http.MethodGet || requests[1].Method != http.MethodPost {
+		t.Fatalf("requests = %+v, want GET then POST", requests)
 	}
-	if paths[1] != "/api/v1/cli/promotions/promo-3/end" || len(bodies[1]) != 0 {
-		t.Fatalf("end request path=%q body=%q, want promo-3 end with empty body", paths[1], bodies[1])
+	if requests[1].Path != "/api/v1/cli/promotions/promo-3/end" || len(requests[1].Body) != 0 {
+		t.Fatalf("end request = %+v, want promo-3 end with empty body", requests[1])
 	}
 	if !strings.Contains(h.stdout.String(), "End requested for Promotion promo-3") {
 		t.Fatalf("stdout = %q, want end accepted result", h.stdout.String())
@@ -794,10 +881,9 @@ func TestExtendDurationOnlyPicksPromotionInteractively(t *testing.T) {
 		rec.record(r)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items":      []any{activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z")},
-				"nextCursor": nil,
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPage(
+				activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-1/extend":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -812,9 +898,12 @@ func TestExtendDurationOnlyPicksPromotionInteractively(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	_, _, _, _, _, bodies, _ := rec.snapshot()
-	if len(bodies) != 2 || decodeJSONBody(t, bodies[1])["extraDurationSeconds"] != float64(2700) {
-		t.Fatalf("bodies = %q, want extend by 2700 seconds", bodies)
+	requests := rec.snapshot()
+	if len(requests) != 2 {
+		t.Fatalf("requests = %+v, want GET then POST", requests)
+	}
+	if body := decodeJSON[extendRequestBody](t, requests[1].Body); body.ExtraDurationSeconds != 2700 {
+		t.Fatalf("body = %+v, want extend by 2700 seconds", body)
 	}
 }
 
@@ -836,12 +925,12 @@ func TestExtendExplicitPromotionPromptsForDuration(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	_, paths, _, _, _, bodies, _ := rec.snapshot()
-	if len(paths) != 1 || paths[0] != "/api/v1/cli/promotions/promo-1/extend" {
-		t.Fatalf("paths = %v, want only extend (no requests picker)", paths)
+	requests := rec.snapshot()
+	if len(requests) != 1 || requests[0].Path != "/api/v1/cli/promotions/promo-1/extend" {
+		t.Fatalf("requests = %+v, want only extend (no requests picker)", requests)
 	}
-	if decodeJSONBody(t, bodies[0])["extraDurationSeconds"] != float64(1800) {
-		t.Fatalf("extend body = %q, want 1800 seconds", bodies[0])
+	if body := decodeJSON[extendRequestBody](t, requests[0].Body); body.ExtraDurationSeconds != 1800 {
+		t.Fatalf("extend body = %+v, want 1800 seconds", body)
 	}
 }
 
@@ -852,16 +941,14 @@ func TestInteractivePickerPaginatesActivePromotions(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
 			if r.URL.Query().Get("cursor") == "cursor-1" {
-				writeJSON(w, http.StatusOK, map[string]any{
-					"items":      []any{activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z")},
-					"nextCursor": nil,
-				}, nil)
+				writeJSON(w, http.StatusOK, requestsPage(
+					activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z"),
+				), nil)
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items":      []any{activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z")},
-				"nextCursor": "cursor-1",
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPageWithCursor("cursor-1",
+				activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-2/extend":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -876,17 +963,17 @@ func TestInteractivePickerPaginatesActivePromotions(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	methods, paths, _, _, _, bodies, queries := rec.snapshot()
-	if len(methods) != 3 || paths[2] != "/api/v1/cli/promotions/promo-2/extend" {
-		t.Fatalf("requests = %v %v, want two GET pages then POST", methods, paths)
+	requests := rec.snapshot()
+	if len(requests) != 3 || requests[2].Path != "/api/v1/cli/promotions/promo-2/extend" {
+		t.Fatalf("requests = %+v, want two GET pages then POST", requests)
 	}
-	if decodeJSONBody(t, bodies[2])["extraDurationSeconds"] != float64(3600) {
-		t.Fatalf("extend body = %q, want 3600 seconds", bodies[2])
+	if body := decodeJSON[extendRequestBody](t, requests[2].Body); body.ExtraDurationSeconds != 3600 {
+		t.Fatalf("extend body = %+v, want 3600 seconds", body)
 	}
-	first, _ := url.ParseQuery(queries[0])
-	second, _ := url.ParseQuery(queries[1])
+	first, _ := url.ParseQuery(requests[0].Query)
+	second, _ := url.ParseQuery(requests[1].Query)
 	if first.Get("status") != "active" || first.Get("cursor") != "" || second.Get("cursor") != "cursor-1" {
-		t.Fatalf("queries = %q then %q, want active page then cursor page", queries[0], queries[1])
+		t.Fatalf("queries = %q then %q, want active page then cursor page", requests[0].Query, requests[1].Query)
 	}
 }
 
@@ -905,7 +992,7 @@ func TestPickerEmptyActivePromotionsFailsClearly(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				rec.record(r)
 				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests" {
-					writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "nextCursor": nil}, nil)
+					writeJSON(w, http.StatusOK, requestsPage(), nil)
 					return
 				}
 				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
@@ -930,19 +1017,16 @@ func TestPickerEmptyActivePromotionsFailsClearly(t *testing.T) {
 	}
 }
 
-func TestInteractivePickerRepromptsOnInvalidInput(t *testing.T) {
+func TestPickerRepromptsOnInvalidSelection(t *testing.T) {
 	rec := &actionRecorder{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.record(r)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items": []any{
-					activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
-					activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z"),
-				},
-				"nextCursor": nil,
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPage(
+				activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+				activePromotionItem("promo-2", "prod", "ReadOnly", "2026-12-01T12:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-2/extend":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -951,22 +1035,59 @@ func TestInteractivePickerRepromptsOnInvalidInput(t *testing.T) {
 	})
 	h := newHarness(t, handler)
 	seedSession(t, h)
-	h.deps.Stdin = strings.NewReader("nope\n2\nbogus\n1h\n")
+	h.deps.Stdin = strings.NewReader("nope\n2\n")
 	h.deps.IsTTY = func(io.Reader) bool { return true }
-	code := h.run("extend", "--endpoint", h.server.URL)
+	code := h.run("extend", "--endpoint", h.server.URL, "2h")
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	_, paths, _, _, _, bodies, _ := rec.snapshot()
-	if len(paths) != 2 || paths[1] != "/api/v1/cli/promotions/promo-2/extend" {
-		t.Fatalf("paths = %v, want promo-2 extend", paths)
+	requests := rec.snapshot()
+	if len(requests) != 2 || requests[1].Path != "/api/v1/cli/promotions/promo-2/extend" {
+		t.Fatalf("requests = %+v, want promo-2 extend", requests)
 	}
-	if decodeJSONBody(t, bodies[1])["extraDurationSeconds"] != float64(3600) {
-		t.Fatalf("extend body = %q, want 3600 seconds", bodies[1])
+	if body := decodeJSON[extendRequestBody](t, requests[1].Body); body.ExtraDurationSeconds != 7200 {
+		t.Fatalf("extend body = %+v, want 7200 seconds", body)
 	}
 	stdout := h.stdout.String()
-	if !strings.Contains(stdout, "between 1 and 2") || !strings.Contains(stdout, "invalid duration") {
-		t.Fatalf("stdout = %q, want reprompt feedback", stdout)
+	if !strings.Contains(stdout, "between 1 and 2") {
+		t.Fatalf("stdout = %q, want picker reprompt feedback", stdout)
+	}
+	if strings.Contains(stdout, "invalid duration") {
+		t.Fatalf("stdout = %q, must not contain duration prompt feedback", stdout)
+	}
+}
+
+func TestExtendDurationPromptRepromptsOnInvalidInput(t *testing.T) {
+	rec := &actionRecorder{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.record(r)
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-1/extend" {
+			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	h := newHarness(t, handler)
+	seedSession(t, h)
+	h.deps.Stdin = strings.NewReader("bogus\n1h\n")
+	h.deps.IsTTY = func(io.Reader) bool { return true }
+	code := h.run("extend", "--endpoint", h.server.URL, "promo-1")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	requests := rec.snapshot()
+	if len(requests) != 1 || requests[0].Path != "/api/v1/cli/promotions/promo-1/extend" {
+		t.Fatalf("requests = %+v, want only promo-1 extend", requests)
+	}
+	if body := decodeJSON[extendRequestBody](t, requests[0].Body); body.ExtraDurationSeconds != 3600 {
+		t.Fatalf("extend body = %+v, want 3600 seconds", body)
+	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "invalid duration") {
+		t.Fatalf("stdout = %q, want duration reprompt feedback", stdout)
+	}
+	if strings.Contains(stdout, "between 1 and 2") {
+		t.Fatalf("stdout = %q, must not contain picker feedback", stdout)
 	}
 }
 
@@ -976,10 +1097,9 @@ func TestJSONModeInteractivePromptsStayOffStdout(t *testing.T) {
 		rec.record(r)
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cli/requests":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"items":      []any{activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z")},
-				"nextCursor": nil,
-			}, nil)
+			writeJSON(w, http.StatusOK, requestsPage(
+				activePromotionItem("promo-1", "the_wilmotts", "JitGuard-Admin", "2026-12-01T11:00:00.000Z"),
+			), nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-1/extend":
 			writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
 		default:
@@ -994,12 +1114,9 @@ func TestJSONModeInteractivePromptsStayOffStdout(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-		t.Fatalf("stdout = %q, want clean JSON: %v", h.stdout.String(), err)
-	}
-	if result["event"] != "promotion_extend_requested" || result["promotionId"] != "promo-1" {
-		t.Fatalf("result = %v", result)
+	result := decodeJSON[extendEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
+	if result.Event != "promotion_extend_requested" || result.PromotionID != "promo-1" {
+		t.Fatalf("result = %+v", result)
 	}
 	if !strings.Contains(h.stderr.String(), "promo-1") || !strings.Contains(h.stderr.String(), "duration") {
 		t.Fatalf("stderr = %q, want interactive prompts on stderr in JSON mode", h.stderr.String())
@@ -1052,20 +1169,20 @@ func TestExtendRefreshesExpiredTokenWithSameIdempotencyKeyAndBody(t *testing.T) 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/auth/token":
-			body := decodeJSONBody(t, recRecordRaw(t, r))
-			if body["grantType"] != "refresh_token" || body["refreshToken"] != testRefresh {
-				t.Errorf("refresh body = %v, want refresh_token grant", body)
+			body := decodeJSON[refreshTokenRequest](t, readRequestBody(r))
+			if body.GrantType != "refresh_token" || body.RefreshToken != testRefresh {
+				t.Errorf("refresh body = %+v, want refresh_token grant", body)
 			}
 			mu.Lock()
 			tokenCalls++
 			mu.Unlock()
-			writeJSON(w, http.StatusOK, map[string]any{
-				"accessToken":          rotatedAccess,
-				"refreshToken":         rotatedRefresh,
-				"tokenType":            "Bearer",
-				"accessTokenExpiresAt": "2026-12-01T10:30:00.000Z",
-				"expiresInSeconds":     900,
-				"sessionId":            testSessionID,
+			writeJSON(w, http.StatusOK, api.TokenResponse{
+				AccessToken:          rotatedAccess,
+				RefreshToken:         rotatedRefresh,
+				TokenType:            "Bearer",
+				AccessTokenExpiresAt: time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC),
+				ExpiresInSeconds:     900,
+				SessionID:            testSessionID,
 			}, nil)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cli/promotions/promo-1/extend":
 			rec.record(r)
@@ -1079,20 +1196,19 @@ func TestExtendRefreshesExpiredTokenWithSameIdempotencyKeyAndBody(t *testing.T) 
 		}
 	})
 	h := newHarness(t, handler)
+	h.keys.set("key-refresh")
 	seedSession(t, h)
 	code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	_, _, _, keys, auths, bodies, _ := rec.snapshot()
-	if len(keys) != 2 || keys[0] == "" || keys[0] != keys[1] {
-		t.Fatalf("Idempotency-Keys = %v, want same key across token refresh", keys)
+	requests := rec.snapshot()
+	if len(requests) != 2 {
+		t.Fatalf("server calls = %d, want 2", len(requests))
 	}
-	if len(bodies) != 2 || string(bodies[0]) != string(bodies[1]) {
-		t.Fatalf("bodies = %q, want identical bytes across token refresh", bodies)
-	}
-	if auths[0] != "Bearer "+testAccess || auths[1] != "Bearer "+rotatedAccess {
-		t.Fatalf("Authorization headers = %v, want old token then refreshed token", auths)
+	assertSameKeyAndBody(t, requests, "key-refresh", `{"extraDurationSeconds":7200}`)
+	if requests[0].Authorization != "Bearer "+testAccess || requests[1].Authorization != "Bearer "+rotatedAccess {
+		t.Fatalf("Authorization headers = %q and %q, want old token then refreshed token", requests[0].Authorization, requests[1].Authorization)
 	}
 	mu.Lock()
 	refreshes := tokenCalls
@@ -1109,37 +1225,79 @@ func TestExtendRefreshesExpiredTokenWithSameIdempotencyKeyAndBody(t *testing.T) 
 	}
 }
 
-func recRecordRaw(t *testing.T, r *http.Request) []byte {
-	t.Helper()
-	buffer := make([]byte, 0, 256)
-	tmp := make([]byte, 256)
-	for {
-		n, err := r.Body.Read(tmp)
-		if n > 0 {
-			buffer = append(buffer, tmp[:n]...)
+func TestExtendRetriesClientTimeoutWithSameKeyAndBody(t *testing.T) {
+	rec := &actionRecorder{}
+	var mu sync.Mutex
+	calls := 0
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.record(r)
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 1 {
+			<-r.Context().Done()
+			return
 		}
-		if err != nil {
-			break
-		}
+		writeJSON(w, http.StatusAccepted, acceptedBody(), nil)
+	})
+	h := newHarness(t, handler)
+	h.deps.HTTPClient = &http.Client{Timeout: 50 * time.Millisecond}
+	h.keys.set("key-timeout")
+	seedSession(t, h)
+	code := h.run("extend", "--endpoint", h.server.URL, "promo-1", "2h")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
 	}
-	return buffer
+	requests := rec.snapshot()
+	if len(requests) != 2 {
+		t.Fatalf("server calls = %d, want 2 after client timeout", len(requests))
+	}
+	assertSameKeyAndBody(t, requests, "key-timeout", `{"extraDurationSeconds":7200}`)
+	sleeps := h.sleeper.durations()
+	if len(sleeps) != 1 || sleeps[0] != time.Second {
+		t.Fatalf("sleeps = %v, want one 1s backoff", sleeps)
+	}
+}
+
+func TestExtendCallerDeadlineIsNotRetried(t *testing.T) {
+	rec := &actionRecorder{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.record(r)
+		t.Errorf("server must not be called with an expired caller deadline")
+		http.NotFound(w, r)
+	})
+	h := newHarness(t, handler)
+	seedSession(t, h)
+	h.deps.Stdout = &h.stdout
+	h.deps.Stderr = &h.stderr
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	code := cli.New(h.deps).Run(ctx, []string{"extend", "--endpoint", h.server.URL, "promo-1", "2h"})
+	if code != 130 {
+		t.Fatalf("exit code = %d, want 130; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	if rec.count() != 0 {
+		t.Fatalf("server calls = %d, want 0", rec.count())
+	}
+	if sleeps := h.sleeper.durations(); len(sleeps) != 0 {
+		t.Fatalf("sleeps = %v, want none", sleeps)
+	}
 }
 
 func TestExtendVersionUnsupportedExitsUpgradeRequiredWithoutRetry(t *testing.T) {
 	rec := &actionRecorder{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.record(r)
-		w.Header().Set("Content-Type", "application/problem+json")
 		w.Header().Set("X-JitGuard-CLI-Latest-Version", "1.2.0")
 		w.Header().Set("X-JitGuard-CLI-Minimum-Version", "1.0.0")
-		w.WriteHeader(http.StatusUpgradeRequired)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"type":      "https://api.jitguard.com/problems/upgrade-required",
-			"title":     "Upgrade Required",
-			"status":    426,
-			"detail":    "JITGuard CLI 0.1.0 is below the minimum supported version 1.0.0. Upgrade the CLI to continue.",
-			"error":     "cli_version_unsupported",
-			"requestId": "req-upgrade",
+		writeProblemResponse(w, api.Problem{
+			Type:      "https://api.jitguard.com/problems/upgrade-required",
+			Title:     "Upgrade Required",
+			Status:    http.StatusUpgradeRequired,
+			Detail:    "JITGuard CLI 0.1.0 is below the minimum supported version 1.0.0. Upgrade the CLI to continue.",
+			Error:     api.ErrorCodeCLIVersionUnsupported,
+			RequestID: "req-upgrade",
 		})
 	})
 	h := newHarness(t, handler)
@@ -1178,12 +1336,9 @@ func TestExtendVersionWarningStaysOnStderrInJSONMode(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(h.stdout.String())), &result); err != nil {
-		t.Fatalf("stdout = %q, want clean JSON: %v", h.stdout.String(), err)
-	}
-	if result["event"] != "promotion_extend_requested" {
-		t.Fatalf("result = %v", result)
+	result := decodeJSON[extendEvent](t, []byte(strings.TrimSpace(h.stdout.String())))
+	if result.Event != "promotion_extend_requested" {
+		t.Fatalf("result = %+v", result)
 	}
 	if !strings.Contains(h.stderr.String(), "newer JITGuard CLI") || !strings.Contains(h.stderr.String(), "0.2.0") {
 		t.Fatalf("stderr = %q, want newer version warning", h.stderr.String())
@@ -1195,11 +1350,12 @@ func TestExtendRetryInterruptedExitsInterrupted(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.record(r)
 		w.Header().Set("Retry-After", "5")
-		writeProblem(w, http.StatusServiceUnavailable, "publish_failed", "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.")
+		writeProblem(w, http.StatusServiceUnavailable, api.ErrorCodePublishFailed, "The promotion extension could not be submitted. Retry the request with the same Idempotency-Key.")
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	h := newHarness(t, handler)
+	h.keys.set("key-interrupted")
 	seedSession(t, h)
 	h.sleeper.onWait = func(context.Context, time.Duration) error {
 		cancel()

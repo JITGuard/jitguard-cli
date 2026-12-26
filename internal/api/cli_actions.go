@@ -86,33 +86,43 @@ func validateActionAccepted(response *ActionAcceptedResponse) error {
 
 // ActivePromotion is one of the caller's active Promotions, used by pickers.
 type ActivePromotion struct {
-	PromotionID       string
-	AccountID         string
-	AccountName       string
-	PermissionSetArn  string
-	PermissionSetName string
-	ExpiresAt         string
+	PromotionID string
+	AccountPermissionSet
+	ExpiresAt string
 }
 
-type requestListPage struct {
-	Items      []requestListSummary `json:"items"`
-	NextCursor *string              `json:"nextCursor"`
+// RequestPromotion is the Promotion summary attached to a request list item.
+type RequestPromotion struct {
+	PromotionID string `json:"promotionId"`
+	Status      string `json:"status"`
+	StartedAt   string `json:"startedAt"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+	EndedAt     string `json:"endedAt,omitempty"`
 }
 
-type requestListSummary struct {
-	AccountID         string `json:"accountId"`
-	AccountName       string `json:"accountName"`
-	PermissionSetArn  string `json:"permissionSetArn"`
-	PermissionSetName string `json:"permissionSetName"`
-	Promotion         *struct {
-		PromotionID string `json:"promotionId"`
-		Status      string `json:"status"`
-		ExpiresAt   string `json:"expiresAt"`
-	} `json:"promotion"`
+// RequestSummary is one CLI request list item from GET /requests.
+type RequestSummary struct {
+	AccessRequestID string `json:"accessRequestId"`
+	RequesterEmail  string `json:"requesterEmail"`
+	PromotedEmail   string `json:"promotedEmail"`
+	AccountPermissionSet
+	RequestedAt     string            `json:"requestedAt"`
+	DurationSeconds int               `json:"durationSeconds"`
+	Reason          string            `json:"reason"`
+	State           string            `json:"state"`
+	Outcome         string            `json:"outcome,omitempty"`
+	ReasonCode      string            `json:"reasonCode,omitempty"`
+	DisplayState    string            `json:"displayState"`
+	Promotion       *RequestPromotion `json:"promotion"`
 }
 
-// ListActivePromotions follows the requests list pages to return the caller's
-// active Promotions for an interactive picker.
+// RequestsPage is one page of CLI requests from GET /requests.
+type RequestsPage struct {
+	Items      []RequestSummary `json:"items"`
+	NextCursor *string          `json:"nextCursor"`
+}
+
+// ListActivePromotions paginates the caller's active Promotions for pickers.
 func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, error) {
 	promotions := make([]ActivePromotion, 0)
 	seenCursors := make(map[string]bool)
@@ -124,7 +134,7 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 		if cursor != "" {
 			query.Set("cursor", cursor)
 		}
-		var response requestListPage
+		var response RequestsPage
 		if err := c.Do(ctx, http.MethodGet, "/requests?"+query.Encode(), nil, &response); err != nil {
 			return nil, err
 		}
@@ -136,12 +146,9 @@ func (c *Client) ListActivePromotions(ctx context.Context) ([]ActivePromotion, e
 				continue
 			}
 			promotions = append(promotions, ActivePromotion{
-				PromotionID:       item.Promotion.PromotionID,
-				AccountID:         item.AccountID,
-				AccountName:       item.AccountName,
-				PermissionSetArn:  item.PermissionSetArn,
-				PermissionSetName: item.PermissionSetName,
-				ExpiresAt:         item.Promotion.ExpiresAt,
+				PromotionID:          item.Promotion.PromotionID,
+				AccountPermissionSet: item.AccountPermissionSet,
+				ExpiresAt:            item.Promotion.ExpiresAt,
 			})
 		}
 		if response.NextCursor == nil || strings.TrimSpace(*response.NextCursor) == "" {

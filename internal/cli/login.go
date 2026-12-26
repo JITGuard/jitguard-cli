@@ -139,20 +139,20 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 		}
 
 		switch apiErr.ErrorCode() {
-		case "authorization_pending":
+		case api.ErrorCodeAuthorizationPending:
 			rateLimitRetries = 0
 			continue
-		case "slow_down":
+		case api.ErrorCodeSlowDown:
 			rateLimitRetries = 0
 			interval += slowDownIncrement
 			continue
-		case "expired_token":
+		case api.ErrorCodeExpiredToken:
 			rateLimitRetries = 0
 			if err := reissueCode(); err != nil {
 				return err
 			}
 			continue
-		case "access_denied":
+		case api.ErrorCodeAccessDenied:
 			return errors.New("login was denied in Slack; no credentials were saved")
 		default:
 			return fmt.Errorf("login failed: %w", apiErr)

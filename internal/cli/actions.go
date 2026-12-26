@@ -169,7 +169,7 @@ func runEnd(ctx context.Context, inv *Invocation) error {
 }
 
 func renderEndAccepted(out *Output, promotionID string, accepted *api.ActionAcceptedResponse) error {
-	next := fmt.Sprintf("The engine will end the Promotion asynchronously; check `jitguard status` or `jitguard show %s`.", promotionID)
+	next := fmt.Sprintf("The engine will end the Promotion asynchronously; check Promotion %s in Slack or the console.", promotionID)
 	if out.IsJSON() {
 		return out.Event("promotion_end_requested", map[string]any{
 			"promotionId": promotionID,
@@ -182,7 +182,7 @@ func renderEndAccepted(out *Output, promotionID string, accepted *api.ActionAcce
 }
 
 func renderExtendAccepted(out *Output, promotionID string, extraSeconds int, accepted *api.ActionAcceptedResponse) error {
-	next := fmt.Sprintf("The engine will apply the extension asynchronously; check `jitguard status` or `jitguard show %s`.", promotionID)
+	next := fmt.Sprintf("The engine will apply the extension asynchronously; check Promotion %s in Slack or the console.", promotionID)
 	if out.IsJSON() {
 		return out.Event("promotion_extend_requested", map[string]any{
 			"promotionId":          promotionID,
@@ -196,46 +196,53 @@ func renderExtendAccepted(out *Output, promotionID string, extraSeconds int, acc
 	return nil
 }
 
-func wrapPromotionError(action, promotionID string, extraSeconds int, err error) error {
+func isCallerContextError(err error) bool {
+	var networkErr *api.NetworkError
+	if errors.As(err, &networkErr) {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func isPassthroughActionError(err error) bool {
 	var upgradeErr *api.VersionUnsupportedError
 	if errors.As(err, &upgradeErr) {
+		return true
+	}
+	return errors.Is(err, api.ErrNotLoggedIn) || errors.Is(err, api.ErrSessionExpired) || isCallerContextError(err)
+}
+
+func wrapPromotionError(action, promotionID string, extraSeconds int, err error) error {
+	if isPassthroughActionError(err) {
 		return err
 	}
+	prefix := fmt.Sprintf("cannot %s Promotion %s", action, promotionID)
 	var apiErr *api.APIError
-	if errors.As(err, &apiErr) {
-		switch apiErr.ErrorCode() {
-		case "promotion_not_found":
-			return fmt.Errorf("cannot %s Promotion %s: %s", action, promotionID, apiErr.Error())
-		case "not_owner":
-			return fmt.Errorf("cannot %s Promotion %s: %s", action, promotionID, apiErr.Error())
-		case "promotion_not_active":
-			return fmt.Errorf("cannot %s Promotion %s: %s", action, promotionID, apiErr.Error())
-		case "duration_exceeded":
-			detail := apiErr.DetailText()
-			if apiErr.Problem.MaxExtraDurationSeconds > 0 || apiErr.Problem.MaxDurationSeconds > 0 {
-				parts := make([]string, 0, 2)
-				if apiErr.Problem.MaxExtraDurationSeconds > 0 {
-					extra := apiErr.Problem.MaxExtraDurationSeconds
-					parts = append(parts, fmt.Sprintf("maximum extra duration is %s (%d seconds)", formatDurationSeconds(extra), extra))
-				}
-				if apiErr.Problem.MaxDurationSeconds > 0 {
-					total := apiErr.Problem.MaxDurationSeconds
-					parts = append(parts, fmt.Sprintf("maximum total duration is %s (%d seconds)", formatDurationSeconds(total), total))
-				}
-				detail = detail + " " + strings.Join(parts, "; ") + "."
+	if !errors.As(err, &apiErr) {
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+	switch apiErr.ErrorCode() {
+	case api.ErrorCodePromotionNotFound, api.ErrorCodeNotOwner, api.ErrorCodePromotionNotActive:
+		return fmt.Errorf("%s: %s", prefix, apiErr.Error())
+	case api.ErrorCodeDurationExceeded:
+		detail := apiErr.DetailText()
+		if apiErr.Problem.MaxExtraDurationSeconds > 0 || apiErr.Problem.MaxDurationSeconds > 0 {
+			parts := make([]string, 0, 2)
+			if apiErr.Problem.MaxExtraDurationSeconds > 0 {
+				extra := apiErr.Problem.MaxExtraDurationSeconds
+				parts = append(parts, fmt.Sprintf("maximum extra duration is %s (%d seconds)", formatDurationSeconds(extra), extra))
 			}
-			return fmt.Errorf("cannot %s Promotion %s by %s (%d seconds): %s", action, promotionID, formatDurationSeconds(extraSeconds), extraSeconds, detail)
-		case "idempotency_conflict":
-			return fmt.Errorf("cannot %s Promotion %s: idempotency key conflict: %s Rerun the command to mint a fresh key.", action, promotionID, apiErr.Error())
+			if apiErr.Problem.MaxDurationSeconds > 0 {
+				total := apiErr.Problem.MaxDurationSeconds
+				parts = append(parts, fmt.Sprintf("maximum total duration is %s (%d seconds)", formatDurationSeconds(total), total))
+			}
+			detail = detail + " " + strings.Join(parts, "; ") + "."
 		}
-		if apiErr.StatusCode >= 400 {
-			return fmt.Errorf("cannot %s Promotion %s: %w", action, promotionID, err)
-		}
+		return fmt.Errorf("%s by %s (%d seconds): %s", prefix, formatDurationSeconds(extraSeconds), extraSeconds, detail)
+	case api.ErrorCodeIdempotencyConflict:
+		return fmt.Errorf("%s: idempotency key conflict: %s Rerun the command to mint a fresh key.", prefix, apiErr.Error())
 	}
-	if errors.Is(err, api.ErrNotLoggedIn) || errors.Is(err, api.ErrSessionExpired) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return fmt.Errorf("cannot %s Promotion %s: %w", action, promotionID, err)
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 const (
@@ -244,10 +251,7 @@ const (
 	maxActionRetryDelay  = 30 * time.Second
 )
 
-// runIdempotentAction mints one fresh Idempotency-Key per logical action and
-// retries timeouts, 503 publish failures and in-progress conflicts with that
-// same key and identical request body. The action closure rebuilds the
-// deterministic body on each attempt.
+// runIdempotentAction retries transient failures with one key and an identical body.
 func runIdempotentAction(ctx context.Context, inv *Invocation, action func(key string) error) error {
 	key, err := inv.App.deps.NewIdempotencyKey()
 	if err != nil {
@@ -277,7 +281,7 @@ func runIdempotentAction(ctx context.Context, inv *Invocation, action func(key s
 }
 
 func actionRetryDelay(err error, attempt int) (time.Duration, bool) {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil {
 		return 0, false
 	}
 	var upgradeErr *api.VersionUnsupportedError
@@ -292,6 +296,9 @@ func actionRetryDelay(err error, attempt int) (time.Duration, bool) {
 	if errors.As(err, &networkErr) {
 		return backoff, true
 	}
+	if isCallerContextError(err) {
+		return 0, false
+	}
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) {
 		switch {
@@ -300,7 +307,7 @@ func actionRetryDelay(err error, attempt int) (time.Duration, bool) {
 				return apiErr.RetryAfter, true
 			}
 			return backoff, true
-		case apiErr.StatusCode == http.StatusConflict && apiErr.ErrorCode() == "idempotency_in_progress":
+		case apiErr.StatusCode == http.StatusConflict && apiErr.ErrorCode() == api.ErrorCodeIdempotencyInProgress:
 			if apiErr.RetryAfter > 0 {
 				return apiErr.RetryAfter, true
 			}
@@ -310,8 +317,7 @@ func actionRetryDelay(err error, attempt int) (time.Duration, bool) {
 	return 0, false
 }
 
-// parseDurationSeconds accepts hours as a bare number (2, 1.5) or a Go-style
-// duration suffix/combination (2h, 90m, 45s, 1h30m), returning whole seconds.
+// parseDurationSeconds converts hours or a Go duration to whole seconds.
 func parseDurationSeconds(raw string) (int, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" {

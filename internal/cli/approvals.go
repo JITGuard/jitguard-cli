@@ -28,7 +28,7 @@ func approveCommand() *Command {
 		Description: "Submits an approved decision for a pending approval request.\n" +
 			"The engine remains the authority and applies the decision asynchronously.",
 		Run: func(ctx context.Context, inv *Invocation) error {
-			return runApprovalDecision(ctx, inv, "approve", "approved")
+			return runApprovalDecision(ctx, inv, "approve", api.ApprovalDecisionApproved)
 		},
 	}
 }
@@ -41,7 +41,7 @@ func denyCommand() *Command {
 		Description: "Submits a denied decision for a pending approval request.\n" +
 			"The engine remains the authority and applies the decision asynchronously.",
 		Run: func(ctx context.Context, inv *Invocation) error {
-			return runApprovalDecision(ctx, inv, "deny", "denied")
+			return runApprovalDecision(ctx, inv, "deny", api.ApprovalDecisionDenied)
 		},
 	}
 }
@@ -56,11 +56,7 @@ func runApprovals(ctx context.Context, inv *Invocation) error {
 	}
 	approvals, err := client.ListApprovals(ctx)
 	if err != nil {
-		var upgradeErr *api.VersionUnsupportedError
-		if errors.As(err, &upgradeErr) {
-			return err
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, api.ErrNotLoggedIn) || errors.Is(err, api.ErrSessionExpired) {
+		if isPassthroughActionError(err) {
 			return err
 		}
 		return fmt.Errorf("could not load pending approvals: %w", err)
@@ -90,8 +86,8 @@ func renderApprovals(out *Output, approvals []api.Approval) error {
 	out.Human("Pending approvals (%d):\n", len(approvals))
 	for i, approval := range approvals {
 		out.Human("\n%d) Approval request: %s\n", i+1, approval.ApprovalID)
-		out.Human("   Account: %s\n", formatNameAndID(approval.AccountName, approval.AccountID))
-		out.Human("   Permission set: %s\n", formatNameAndID(approval.PermissionSetName, approval.PermissionSetArn))
+		out.Human("   Account: %s\n", approval.AccountLabel())
+		out.Human("   Permission set: %s\n", approval.PermissionSetLabel())
 		requester := approval.RequesterEmail
 		if name := strings.TrimSpace(approval.RequesterDisplayName); name != "" {
 			requester = fmt.Sprintf("%s (%s)", approval.RequesterEmail, name)
@@ -115,20 +111,7 @@ func renderApprovals(out *Output, approvals []api.Approval) error {
 	return nil
 }
 
-func formatNameAndID(name, id string) string {
-	name = strings.TrimSpace(name)
-	id = strings.TrimSpace(id)
-	switch {
-	case name == "":
-		return id
-	case id == "" || name == id:
-		return name
-	default:
-		return fmt.Sprintf("%s (%s)", name, id)
-	}
-}
-
-func runApprovalDecision(ctx context.Context, inv *Invocation, verb, decision string) error {
+func runApprovalDecision(ctx context.Context, inv *Invocation, verb string, decision api.ApprovalDecision) error {
 	if len(inv.Args) > 1 {
 		return &UsageError{Message: fmt.Sprintf("%s accepts at most one approvalId", verb)}
 	}
@@ -156,31 +139,25 @@ func runApprovalDecision(ctx context.Context, inv *Invocation, verb, decision st
 }
 
 func wrapApprovalDecisionError(verb, approvalID string, err error) error {
-	var upgradeErr *api.VersionUnsupportedError
-	if errors.As(err, &upgradeErr) {
+	if isPassthroughActionError(err) {
 		return err
 	}
+	prefix := fmt.Sprintf("cannot %s approval request %s", verb, approvalID)
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.ErrorCode() {
-		case "approval_not_found", "not_approver":
-			return fmt.Errorf("cannot %s approval request %s: %s", verb, approvalID, apiErr.Error())
-		case "approval_not_pending":
-			return fmt.Errorf("cannot %s approval request %s: %s (it may already have been decided or expired)", verb, approvalID, apiErr.Error())
-		case "idempotency_conflict":
-			return fmt.Errorf("cannot %s approval request %s: idempotency key conflict: %s Rerun the command to mint a fresh key.", verb, approvalID, apiErr.Error())
-		}
-		if apiErr.StatusCode >= 400 {
-			return fmt.Errorf("cannot %s approval request %s: %w", verb, approvalID, err)
+		case api.ErrorCodeApprovalNotFound, api.ErrorCodeNotApprover:
+			return fmt.Errorf("%s: %s", prefix, apiErr.Error())
+		case api.ErrorCodeApprovalNotPending:
+			return fmt.Errorf("%s: %s (it may already have been decided or expired)", prefix, apiErr.Error())
+		case api.ErrorCodeIdempotencyConflict:
+			return fmt.Errorf("%s: idempotency key conflict: %s Rerun the command to mint a fresh key.", prefix, apiErr.Error())
 		}
 	}
-	if errors.Is(err, api.ErrNotLoggedIn) || errors.Is(err, api.ErrSessionExpired) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return fmt.Errorf("cannot %s approval request %s: %w", verb, approvalID, err)
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
-func renderApprovalDecision(out *Output, approvalID, decision string, accepted *api.ActionAcceptedResponse) error {
+func renderApprovalDecision(out *Output, approvalID string, decision api.ApprovalDecision, accepted *api.ActionAcceptedResponse) error {
 	next := "The engine will apply the decision asynchronously; run `jitguard approvals` to see remaining requests."
 	if out.IsJSON() {
 		return out.Event("approval_decision_submitted", map[string]any{

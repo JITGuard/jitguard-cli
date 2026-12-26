@@ -23,8 +23,7 @@ func promptWriter(out *Output) io.Writer {
 	return out.Stdout()
 }
 
-// readPromptLine writes prompt and reads one line without buffering past the
-// newline, so callers can prompt several times from the same reader.
+// readPromptLine writes prompt and reads one line without buffering past the newline.
 func readPromptLine(ctx context.Context, in io.Reader, w io.Writer, prompt string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -66,11 +65,7 @@ func readPromptLine(ctx context.Context, in io.Reader, w io.Writer, prompt strin
 func pickActivePromotion(ctx context.Context, inv *Invocation, client *api.Client, action string) (api.ActivePromotion, error) {
 	promotions, err := client.ListActivePromotions(ctx)
 	if err != nil {
-		var upgradeErr *api.VersionUnsupportedError
-		if errors.As(err, &upgradeErr) {
-			return api.ActivePromotion{}, err
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, api.ErrNotLoggedIn) || errors.Is(err, api.ErrSessionExpired) {
+		if isPassthroughActionError(err) {
 			return api.ActivePromotion{}, err
 		}
 		return api.ActivePromotion{}, fmt.Errorf("could not list your active Promotions: %w", err)
@@ -81,16 +76,8 @@ func pickActivePromotion(ctx context.Context, inv *Invocation, client *api.Clien
 	writer := promptWriter(inv.Output)
 	fmt.Fprintln(writer, "Your active Promotions:")
 	for i, promotion := range promotions {
-		account := promotion.AccountName
-		if account == "" {
-			account = promotion.AccountID
-		} else if promotion.AccountID != "" {
-			account = fmt.Sprintf("%s (%s)", promotion.AccountName, promotion.AccountID)
-		}
-		permissionSet := promotion.PermissionSetName
-		if permissionSet == "" {
-			permissionSet = promotion.PermissionSetArn
-		}
+		account := promotion.AccountLabel()
+		permissionSet := promotion.PermissionSetLabel()
 		if promotion.ExpiresAt != "" {
 			fmt.Fprintf(writer, "  %d) %s - %s / %s (expires %s)\n", i+1, promotion.PromotionID, account, permissionSet, promotion.ExpiresAt)
 		} else {

@@ -41,6 +41,29 @@ var ErrNotLoggedIn = errors.New("not logged in; run `jitguard login` first")
 // ErrSessionExpired is returned when the stored CLI session can no longer be refreshed.
 var ErrSessionExpired = errors.New("your JITGuard session has expired or was revoked; run `jitguard login` again")
 
+// ErrorCode is the stable machine error code from an RFC 7807 problem body.
+type ErrorCode string
+
+const (
+	ErrorCodeInvalidGrant          ErrorCode = "invalid_grant"
+	ErrorCodeInvalidRequest        ErrorCode = "invalid_request"
+	ErrorCodeAccessDenied          ErrorCode = "access_denied"
+	ErrorCodeAuthorizationPending  ErrorCode = "authorization_pending"
+	ErrorCodeSlowDown              ErrorCode = "slow_down"
+	ErrorCodeExpiredToken          ErrorCode = "expired_token"
+	ErrorCodeCLIVersionUnsupported ErrorCode = "cli_version_unsupported"
+	ErrorCodePublishFailed         ErrorCode = "publish_failed"
+	ErrorCodePromotionNotFound     ErrorCode = "promotion_not_found"
+	ErrorCodeNotOwner              ErrorCode = "not_owner"
+	ErrorCodePromotionNotActive    ErrorCode = "promotion_not_active"
+	ErrorCodeDurationExceeded      ErrorCode = "duration_exceeded"
+	ErrorCodeIdempotencyConflict   ErrorCode = "idempotency_conflict"
+	ErrorCodeIdempotencyInProgress ErrorCode = "idempotency_in_progress"
+	ErrorCodeApprovalNotFound      ErrorCode = "approval_not_found"
+	ErrorCodeNotApprover           ErrorCode = "not_approver"
+	ErrorCodeApprovalNotPending    ErrorCode = "approval_not_pending"
+)
+
 // TokenSource supplies the bearer token for authenticated requests and can refresh it after a 401.
 type TokenSource interface {
 	AccessToken(ctx context.Context) (string, error)
@@ -360,9 +383,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 	return nil
 }
 
-func isSessionEndingErrorCode(code string) bool {
+func isSessionEndingErrorCode(code ErrorCode) bool {
 	switch code {
-	case "invalid_grant", "invalid_request", "access_denied":
+	case ErrorCodeInvalidGrant, ErrorCodeInvalidRequest, ErrorCodeAccessDenied:
 		return true
 	default:
 		return false
@@ -409,17 +432,17 @@ func parseRetryAfter(value string) time.Duration {
 
 // Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
-	Type                    string `json:"type"`
-	Title                   string `json:"title"`
-	Status                  int    `json:"status"`
-	Detail                  string `json:"detail"`
-	Instance                string `json:"instance"`
-	RequestID               string `json:"requestId"`
-	Error                   string `json:"error"`
-	Message                 string `json:"message"`
-	Field                   string `json:"field"`
-	MaxDurationSeconds      int    `json:"maxDurationSeconds"`
-	MaxExtraDurationSeconds int    `json:"maxExtraDurationSeconds"`
+	Type                    string    `json:"type"`
+	Title                   string    `json:"title"`
+	Status                  int       `json:"status"`
+	Detail                  string    `json:"detail"`
+	Instance                string    `json:"instance"`
+	RequestID               string    `json:"requestId"`
+	Error                   ErrorCode `json:"error"`
+	Message                 string    `json:"message"`
+	Field                   string    `json:"field"`
+	MaxDurationSeconds      int       `json:"maxDurationSeconds"`
+	MaxExtraDurationSeconds int       `json:"maxExtraDurationSeconds"`
 }
 
 // APIError is a non-2xx response other than HTTP 426.
@@ -430,7 +453,7 @@ type APIError struct {
 }
 
 // ErrorCode returns the stable machine error code from the problem body.
-func (e *APIError) ErrorCode() string { return e.Problem.Error }
+func (e *APIError) ErrorCode() ErrorCode { return e.Problem.Error }
 
 // DetailText returns the most specific human explanation available.
 func (e *APIError) DetailText() string {

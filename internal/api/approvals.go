@@ -10,11 +10,8 @@ import (
 
 // Approval is one pending Approval request where the caller is an approver.
 type Approval struct {
-	ApprovalID           string `json:"approvalId"`
-	AccountID            string `json:"accountId"`
-	AccountName          string `json:"accountName"`
-	PermissionSetArn     string `json:"permissionSetArn"`
-	PermissionSetName    string `json:"permissionSetName"`
+	ApprovalID string `json:"approvalId"`
+	AccountPermissionSet
 	RequesterEmail       string `json:"requesterEmail"`
 	RequesterDisplayName string `json:"requesterDisplayName,omitempty"`
 	Reason               string `json:"reason"`
@@ -40,17 +37,30 @@ func (c *Client) ListApprovals(ctx context.Context) ([]Approval, error) {
 	return response.Approvals, nil
 }
 
+// ApprovalDecision is the decision submitted for a pending Approval.
+type ApprovalDecision string
+
+const (
+	ApprovalDecisionApproved ApprovalDecision = "approved"
+	ApprovalDecisionDenied   ApprovalDecision = "denied"
+)
+
+// Valid reports whether the decision is approved or denied.
+func (d ApprovalDecision) Valid() bool {
+	return d == ApprovalDecisionApproved || d == ApprovalDecisionDenied
+}
+
 type approvalDecisionRequest struct {
-	Decision string `json:"decision"`
+	Decision ApprovalDecision `json:"decision"`
 }
 
 // DecideApproval submits an approved or denied decision for a pending Approval.
-func (c *Client) DecideApproval(ctx context.Context, approvalID, decision, idempotencyKey string) (*ActionAcceptedResponse, error) {
+func (c *Client) DecideApproval(ctx context.Context, approvalID string, decision ApprovalDecision, idempotencyKey string) (*ActionAcceptedResponse, error) {
 	approvalID = strings.TrimSpace(approvalID)
 	if approvalID == "" {
 		return nil, errors.New("approval id is required")
 	}
-	if decision != "approved" && decision != "denied" {
+	if !decision.Valid() {
 		return nil, errors.New("decision must be approved or denied")
 	}
 	var response ActionAcceptedResponse

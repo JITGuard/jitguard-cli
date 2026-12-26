@@ -83,17 +83,19 @@ command prompts on the terminal; without a TTY, pass the arguments explicitly
 or the command prints usage and exits `2`. `extend` accepts the additional
 duration as hours (`2`, `1.5`) or with a unit (`2h`, `90m`, `45s`, `1h30m`).
 Every action prints the accepted result and what happens next: the engine
-applies extensions, endings and approval decisions asynchronously, so use
-`jitguard status`, `jitguard show <id>` or `jitguard approvals` to follow up.
+applies extensions, endings and approval decisions asynchronously, so confirm
+the outcome in Slack or the console (or run `jitguard approvals` to review
+remaining pending approvals).
 
 Mutating actions send a fresh `Idempotency-Key` per logical submission and
-retry timeouts, `503 publish_failed` and `409 idempotency_in_progress` with the
-same key and identical body bytes. Engine refusals (`not_owner`,
-`promotion_not_found`, `promotion_not_active`, `duration_exceeded`,
-`approval_not_found`, `not_approver`, `approval_not_pending`) and API failures
-are printed to stderr with a non-zero exit code. `--json` writes one
-machine-readable JSON object to stdout for each command (approvals use an
-`approvals` array with the pending requests).
+retry transport failures (including timeouts), any `503` and
+`409 idempotency_in_progress`, up to four attempts, with the same key and
+identical body bytes, honouring `Retry-After` when present. Engine refusals
+(`not_owner`, `promotion_not_found`, `promotion_not_active`, `duration_exceeded`,
+`approval_not_found`, `not_approver`, `approval_not_pending`,
+`idempotency_conflict`) and other API failures are printed to stderr with a
+non-zero exit code. `--json` writes one machine-readable JSON object to stdout
+for each command (approvals use an `approvals` array with the pending requests).
 
 ## Compatibility
 
