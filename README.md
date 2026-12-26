@@ -59,6 +59,40 @@ jitguard login --endpoint https://dev.app.jitguard.com
 JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 ```
 
+## See your access
+
+```sh
+jitguard status
+jitguard show AR#01J8ZINTERACTION00000001
+jitguard watch AR#01J8ZINTERACTION00000001
+jitguard history [--all]
+```
+
+- `status` lists your Access requests waiting on approval (id, account,
+  permission set, waiting since, expiry and "waiting on approval") followed by
+  your active Promotions (account, permission set, remaining time and expiry).
+  Pending requests show the requested window expiry (`requestedAt +
+  durationSeconds`); the CLI read API does not currently expose the separate
+  Approval-record expiry timestamp.
+- `show <id>` prints one Access request across its lifecycle with the same
+  `accessRequestId`: checking, pending approval, approved, granted, or ended,
+  including Promotion status, expiry and reason code when terminal.
+- `watch <id>` long-polls `GET /api/v1/cli/requests/{accessRequestId}` with
+  `waitSeconds=20` until a terminal display state, printing each view (and
+  re-issuing the wait when it elapses on an intermediate state). Ctrl-C stops
+  watching immediately without cancelling or mutating the request and exits
+  with the conventional interrupt code `130`.
+- `history` lists terminal outcomes newest first — denied, rejected, expired
+  and failed Access requests plus ended (completed or cancelled) Promotions —
+  with reason codes. It follows server pagination (`nextCursor`) to show the
+  recent terminal outcomes; `history --all` fetches every page.
+
+All four commands support `--json` on stdout while warnings and errors stay on
+stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
+`show` returns the request detail, `watch` writes one JSON request view per
+line, and `history` returns `{"items":[],"nextCursor":null}`. Unknown or foreign
+ids fail with a generic `not_found` error and exit code `1`.
+
 ## Compatibility
 
 Every request sends `User-Agent: jitguard-cli/<version>` and
@@ -71,7 +105,8 @@ instruction and exits with code `4`.
 ## Scripting
 
 `--json` writes machine-readable JSON to stdout (newline-delimited events for
-`login`), keeping warnings and errors on stderr so stdout stays clean.
+`login`, newline-delimited request views for `watch`), keeping warnings and
+errors on stderr so stdout stays clean.
 
 | Exit code | Meaning |
 |-----------|---------|
@@ -82,9 +117,13 @@ instruction and exits with code `4`.
 | `4` | Upgrade required (server returned HTTP 426) |
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
-Commands currently available: `login`, `version` and `help`. Request, status,
-approval and device-management commands ship in follow-up tickets on the same
-shared client, endpoint, output, exit-code and credential-store plumbing.
+Commands currently available: `login`, `status`, `show`, `watch`, `history`,
+`version` and `help`. Request, extend/end, approval and device-management
+commands ship in follow-up tickets on the same shared client, endpoint, output,
+exit-code and credential-store plumbing.
+
+Flags may appear before or after positional arguments (for example
+`jitguard show AR#... --json`).
 
 ## Releasing
 

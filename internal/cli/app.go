@@ -106,6 +106,10 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(statusCommand())
+	app.register(showCommand())
+	app.register(watchCommand())
+	app.register(historyCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -143,6 +147,9 @@ type UsageError struct {
 }
 
 func (e *UsageError) Error() string { return e.Message }
+
+// now returns the injected clock for deterministic output.
+func (inv *Invocation) now() time.Time { return inv.App.deps.Now() }
 
 // Endpoint resolves --endpoint, then JITGUARD_ENDPOINT, then production.
 func (inv *Invocation) Endpoint() string {
@@ -231,7 +238,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.Flags != nil {
 		command.Flags(cmdFlags)
 	}
-	if err := cmdFlags.Parse(rest[1:]); err != nil {
+	if err := cmdFlags.Parse(parseCommandArgs(cmdFlags, rest[1:])); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
 			return exitcode.OK
@@ -251,6 +258,43 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.handleCommandError(out, command, err)
 	}
 	return exitcode.OK
+}
+
+// parseCommandArgs allows flags anywhere after the command name, moving
+// positionals after a "--" terminator so the standard flag package can parse it.
+func parseCommandArgs(fs *flag.FlagSet, args []string) []string {
+	flags := make([]string, 0, len(args))
+	positionals := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if strings.IndexByte(name, '=') >= 0 {
+				continue
+			}
+			definition := fs.Lookup(name)
+			if definition == nil {
+				continue
+			}
+			if boolFlag, ok := definition.Value.(interface{ IsBoolFlag() bool }); ok && boolFlag.IsBoolFlag() {
+				continue
+			}
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	reordered := append(flags, "--")
+	reordered = append(reordered, positionals...)
+	return reordered
 }
 
 func (a *App) handleRootError(err error) int {
