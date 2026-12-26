@@ -254,8 +254,9 @@ type refreshTokenGrant struct {
 }
 
 type requestOptions struct {
-	authenticated bool
-	retried       bool
+	authenticated  bool
+	retried        bool
+	idempotencyKey string
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any, opts requestOptions) error {
@@ -299,6 +300,9 @@ func (c *Client) doPayload(ctx context.Context, method, path string, payload []b
 			return err
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if opts.idempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", opts.idempotencyKey)
 	}
 
 	response, err := c.http.Do(request)
@@ -405,14 +409,17 @@ func parseRetryAfter(value string) time.Duration {
 
 // Problem is the RFC 7807 problem body including its legacy error and message fields.
 type Problem struct {
-	Type      string `json:"type"`
-	Title     string `json:"title"`
-	Status    int    `json:"status"`
-	Detail    string `json:"detail"`
-	Instance  string `json:"instance"`
-	RequestID string `json:"requestId"`
-	Error     string `json:"error"`
-	Message   string `json:"message"`
+	Type                    string `json:"type"`
+	Title                   string `json:"title"`
+	Status                  int    `json:"status"`
+	Detail                  string `json:"detail"`
+	Instance                string `json:"instance"`
+	RequestID               string `json:"requestId"`
+	Error                   string `json:"error"`
+	Message                 string `json:"message"`
+	Field                   string `json:"field"`
+	MaxDurationSeconds      int    `json:"maxDurationSeconds"`
+	MaxExtraDurationSeconds int    `json:"maxExtraDurationSeconds"`
 }
 
 // APIError is a non-2xx response other than HTTP 426.

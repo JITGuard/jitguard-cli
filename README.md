@@ -59,6 +59,42 @@ jitguard login --endpoint https://dev.app.jitguard.com
 JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 ```
 
+## Extend, end and approve
+
+Act on your own active Promotions and decide approval requests:
+
+```sh
+# Extend an active Promotion by an additional duration (2, 1.5, 2h, 90m, 1h30m)
+jitguard extend <promotionId> 2h
+jitguard extend 2h                  # pick one of your active Promotions interactively
+
+# End an active Promotion early
+jitguard end <promotionId>
+jitguard end                        # pick interactively
+
+# Review pending approval requests where you are an approver
+jitguard approvals
+jitguard approve <approvalId>
+jitguard deny <approvalId>
+```
+
+When no `promotionId` is given (or `extend` is missing its duration), the
+command prompts on the terminal; without a TTY, pass the arguments explicitly
+or the command prints usage and exits `2`. `extend` accepts the additional
+duration as hours (`2`, `1.5`) or with a unit (`2h`, `90m`, `45s`, `1h30m`).
+Every action prints the accepted result and what happens next: the engine
+applies extensions, endings and approval decisions asynchronously, so use
+`jitguard status`, `jitguard show <id>` or `jitguard approvals` to follow up.
+
+Mutating actions send a fresh `Idempotency-Key` per logical submission and
+retry timeouts, `503 publish_failed` and `409 idempotency_in_progress` with the
+same key and identical body bytes. Engine refusals (`not_owner`,
+`promotion_not_found`, `promotion_not_active`, `duration_exceeded`,
+`approval_not_found`, `not_approver`, `approval_not_pending`) and API failures
+are printed to stderr with a non-zero exit code. `--json` writes one
+machine-readable JSON object to stdout for each command (approvals use an
+`approvals` array with the pending requests).
+
 ## Compatibility
 
 Every request sends `User-Agent: jitguard-cli/<version>` and
@@ -82,9 +118,10 @@ instruction and exits with code `4`.
 | `4` | Upgrade required (server returned HTTP 426) |
 | `130` | Interrupted (Ctrl-C / SIGTERM) |
 
-Commands currently available: `login`, `version` and `help`. Request, status,
-approval and device-management commands ship in follow-up tickets on the same
-shared client, endpoint, output, exit-code and credential-store plumbing.
+Commands currently available: `login`, `extend`, `end`, `approvals`,
+`approve`, `deny`, `version` and `help`. Request, status, history and
+device-management commands ship in follow-up tickets on the same shared
+client, endpoint, output, exit-code and credential-store plumbing.
 
 ## Releasing
 

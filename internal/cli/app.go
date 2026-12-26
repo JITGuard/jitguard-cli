@@ -36,6 +36,12 @@ type Deps struct {
 	OpenStore func(warn func(message string)) (credstore.Store, error)
 	Sleep     func(ctx context.Context, duration time.Duration) error
 	Now       func() time.Time
+	// Stdin supplies interactive answers when no Promotion id is given.
+	Stdin io.Reader
+	// IsTTY reports whether interactive prompting is possible.
+	IsTTY func(io.Reader) bool
+	// NewIdempotencyKey mints one fresh key per logical mutating action.
+	NewIdempotencyKey func() (string, error)
 }
 
 func (d Deps) withDefaults() Deps {
@@ -67,6 +73,15 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.Now == nil {
 		d.Now = time.Now
+	}
+	if d.Stdin == nil {
+		d.Stdin = os.Stdin
+	}
+	if d.IsTTY == nil {
+		d.IsTTY = isTerminal
+	}
+	if d.NewIdempotencyKey == nil {
+		d.NewIdempotencyKey = generateIdempotencyKey
 	}
 	return d
 }
@@ -106,6 +121,11 @@ func New(deps Deps) *App {
 		commands: map[string]*Command{},
 	}
 	app.register(loginCommand())
+	app.register(extendCommand())
+	app.register(endCommand())
+	app.register(approvalsCommand())
+	app.register(approveCommand())
+	app.register(denyCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -231,7 +251,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	if command.Flags != nil {
 		command.Flags(cmdFlags)
 	}
-	if err := cmdFlags.Parse(rest[1:]); err != nil {
+	positionals, err := parseInterspersed(cmdFlags, rest[1:])
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printCommandUsage(a.deps.Stdout, command)
 			return exitcode.OK
@@ -246,11 +267,37 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	out := NewOutput(a.deps.Stdout, a.deps.Stderr, globals.JSON)
-	inv := &Invocation{App: a, Output: out, Global: &globals, Args: cmdFlags.Args()}
+	inv := &Invocation{App: a, Output: out, Global: &globals, Args: positionals}
 	if err := command.Run(ctx, inv); err != nil {
 		return a.handleCommandError(out, command, err)
 	}
 	return exitcode.OK
+}
+
+// parseInterspersed parses flags that appear before or after positional arguments.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var trailing []string
+	for i, arg := range args {
+		if arg == "--" {
+			trailing = args[i+1:]
+			args = args[:i]
+			break
+		}
+	}
+	positionals := make([]string, 0, len(args))
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		positionals = append(positionals, rest[0])
+		args = rest[1:]
+	}
+	positionals = append(positionals, trailing...)
+	return positionals, nil
 }
 
 func (a *App) handleRootError(err error) int {
