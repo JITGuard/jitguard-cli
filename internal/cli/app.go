@@ -44,6 +44,10 @@ type Deps struct {
 	NewIdempotencyKey func() (string, error)
 	// RunWizard overrides the interactive request wizard (tests).
 	RunWizard WizardRunFunc
+	// CompletionCachePath overrides the local completion options cache file (tests).
+	CompletionCachePath string
+	// CompletionCacheTTL overrides how long completion options stay fresh (default 60s).
+	CompletionCacheTTL time.Duration
 }
 
 func (d Deps) withDefaults() Deps {
@@ -108,6 +112,7 @@ type Command struct {
 	Summary     string
 	Usage       string
 	Description string
+	Hidden      bool
 	Flags       func(fs *flag.FlagSet)
 	Run         func(ctx context.Context, inv *Invocation) error
 }
@@ -138,6 +143,8 @@ func New(deps Deps) *App {
 	app.register(approvalsCommand())
 	app.register(approveCommand())
 	app.register(denyCommand())
+	app.register(completionCommand())
+	app.register(completeCommand())
 	app.register(versionCommand())
 	app.register(helpCommand())
 	return app
@@ -237,6 +244,10 @@ func (a *App) stdoutIsTTY() bool {
 
 // Run parses args and executes the selected command, returning an exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == completeCommandName {
+		a.runCompletionCandidates(ctx, args[1:], "")
+		return exitcode.OK
+	}
 	index, token, hasPositional := findFirstPositional(args)
 	if hasPositional {
 		if command, ok := a.commands[token]; ok {
@@ -492,6 +503,9 @@ func (a *App) printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
 	for _, command := range a.order {
+		if command.Hidden {
+			continue
+		}
 		fmt.Fprintf(w, "  %-10s %s\n", command.Name, command.Summary)
 	}
 	fmt.Fprintln(w, "")

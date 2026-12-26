@@ -135,6 +135,72 @@ cannot be observed after acceptance also falls back to that pending outcome, so
 the caller always receives the id and never retries a duplicate submission.
 `--json` writes the same fields as one clean JSON document on stdout.
 
+## Shell completion
+
+Generate and install dynamic completion for bash, zsh, fish or PowerShell:
+
+```sh
+# bash (or add: eval "$(jitguard completion bash)" to ~/.bashrc)
+mkdir -p ~/.local/share/bash-completion/completions
+jitguard completion bash > ~/.local/share/bash-completion/completions/jitguard
+
+# zsh: write the function into a directory on $fpath, then run compinit
+jitguard completion zsh > "${fpath[1]}/_jitguard"
+# or, in ~/.zshrc after compinit: eval "$(jitguard completion zsh)"
+
+# fish
+mkdir -p ~/.config/fish/completions
+jitguard completion fish > ~/.config/fish/completions/jitguard.fish
+
+# PowerShell: add this line to your $PROFILE
+jitguard completion powershell | Out-String | Invoke-Expression
+```
+
+The scripts complete subcommands (including `completion <shell>` and
+`help <command>`), flags, and the positional request form — both
+`jitguard request <account> <permission-set> <hours>` and the shorthand
+`jitguard <account> <permission-set> <hours>`:
+
+1. The first positional completes eligible account IDs and names from
+   `GET /api/v1/cli/request-options`.
+2. The second completes permission-set ARNs and names for the selected account,
+   resolved the same way as `jitguard request` (exact ID/name or unique prefix).
+3. The third completes duration suggestions (`5m`, `30m`, `2h`, ...) that fit
+   within the selected pair's `maxDurationSeconds`, using the same duration
+   grammar as `request`.
+
+Candidate logic lives in Go behind the hidden `jitguard __complete` command so
+the logic stays in sync across all four shells. Request options are cached
+locally for 60 seconds per API endpoint and caller (CLI session) under the user
+cache directory (`jitguard-cli/completion-options.json`). Completion uses the
+endpoint from a typed `--endpoint` flag, then `JITGUARD_ENDPOINT`, then the
+production origin. If you are not logged in, offline, or the API returns any
+error, completion fails silently with no candidates and no error text in the
+shell buffer; the generated scripts also discard stderr. A fresh cache keeps
+working offline, while an expired cache is not reused after a failed refresh.
+
+### Manual completion check (for PR review)
+
+Build `jitguard` onto `PATH`, load the generated script for your shell, and
+check the request flow:
+
+```sh
+go build -o /tmp/jitguard-check/jitguard .
+PATH="/tmp/jitguard-check:$PATH" bash
+source <(jitguard completion bash)
+
+jitguard req<TAB>                       # completes request
+jitguard request <TAB>                  # eligible account IDs and names
+jitguard request <account> <TAB>        # permission sets for that account
+jitguard request <account> <ps> <TAB>   # durations within the pair's maximum
+```
+
+Repeat with `jitguard completion zsh > "${fpath[1]}/_jitguard"` and
+`compinit`, with the fish completion file above, or with the PowerShell
+`$PROFILE` line. Confirm that subcommands, accounts, permission sets and
+durations complete, and that after `jitguard logout` (or with the API
+unreachable) `<TAB>` adds no candidates and prints no error.
+
 ## Extend, end and approve
 
 Act on your own active Promotions and decide approval requests:
@@ -237,8 +303,8 @@ request view per changed view; request commands write one outcome object.
 
 Commands currently available: `login`, `request` (and the positional
 shorthand), `logout`, `devices`, `status`, `show`, `watch`, `history`,
-`extend`, `end`, `approvals`, `approve`, `deny`, `version` and `help`.
-Remaining commands ship in follow-up tickets on the same shared client,
+`extend`, `end`, `approvals`, `approve`, `deny`, `completion`, `version` and
+`help`. Remaining commands ship in follow-up tickets on the same shared client,
 endpoint, output, exit-code and credential-store plumbing.
 
 Flags may appear before or after positional arguments (for example
