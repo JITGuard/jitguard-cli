@@ -451,8 +451,9 @@ Releases run from `.github/workflows/release.yml` on `main` (stable) and `next`
 semantic-release decides the version from Conventional Commits and creates the
 GitHub Release; `scripts/publish-release.sh` runs GoReleaser to build static
 binaries for macOS, Linux and Windows on `amd64` and `arm64` plus `SHA256SUMS`.
-The first release is pinned to `0.1.0` to match the server's default minimum
-and latest CLI versions.
+A baseline `v0.0.0` tag on the initial commit (created automatically by the
+release workflow when no version tag exists) makes the first release `0.1.0`
+to match the server's default minimum and latest CLI versions.
 
 The workflow uploads the archives, `SHA256SUMS` and both installer scripts
 (`install.sh`, `install.ps1`). After publishing, the `verify-release` job
@@ -467,7 +468,7 @@ See [docs/RELEASING.md](docs/RELEASING.md) for the server version-pinning
 procedure and verification commands. Release signatures/GPG signing keys,
 build provenance attestations, a Homebrew tap and OS code-signing/notarisation
 are intentionally deferred; no signing key is required. CI validates
-`.releaserc.json`, tests the release plugin and installer scripts, runs
+`.releaserc.json`, tests the release guards and installer scripts, runs
 `goreleaser check`, exercises the bash installer against a fixture release in a
 fresh pinned container and the PowerShell installer on Windows, and scans the
 checked-out tree with gitleaks.
