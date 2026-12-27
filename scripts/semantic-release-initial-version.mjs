@@ -1,20 +1,20 @@
-// semantic-release starts repositories at 1.0.0; pin the first release to 0.1.0 (see docs/RELEASING.md).
+// semantic-release starts untagged repositories at 1.0.0; guard the intended first release (see docs/RELEASING.md).
 
 const initialVersion = '0.1.0'
 
-function makeTag(tagFormat, version) {
-  return tagFormat.replace(/\$\{version\}/g, version)
-}
-
 export async function verifyRelease(_pluginConfig, context) {
-  const { lastRelease, nextRelease, branch, options } = context
+  const { lastRelease, nextRelease } = context
   if (!nextRelease || (lastRelease && lastRelease.version)) {
     return
   }
-  const prerelease = branch?.type === 'prerelease'
-  const prereleaseChannel = branch?.prerelease === true ? branch?.name : branch?.prerelease
-  const version = prerelease && prereleaseChannel ? `${initialVersion}-${prereleaseChannel}.1` : initialVersion
-  nextRelease.version = version
-  nextRelease.gitTag = makeTag(options?.tagFormat ?? 'v${version}', version)
-  nextRelease.name = nextRelease.gitTag
+  const version = nextRelease.version ?? ''
+  const isInitialStable = version === initialVersion
+  const isInitialPrerelease = version.startsWith(`${initialVersion}-`)
+  if (isInitialStable || isInitialPrerelease) {
+    return
+  }
+  throw new Error(
+    `First release resolved to ${nextRelease.gitTag ?? version} instead of ${initialVersion}; ` +
+      `the baseline tag v0.0.0 must exist on the initial commit so semantic-release computes ${initialVersion} (see docs/RELEASING.md).`
+  )
 }

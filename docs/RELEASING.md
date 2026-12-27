@@ -6,12 +6,15 @@ repository variable.
 
 ## First release and server version pinning
 
-The first release is `v0.1.0`. semantic-release normally starts a repository at
-`1.0.0`, so `scripts/semantic-release-initial-version.mjs` pins the first
-release on each branch to `0.1.0` (stable) or `0.1.0-next.1` (prerelease);
-subsequent releases are derived from the created tags. The CLI's build-time
-fallback version in `main.go` and `internal/api.DefaultVersion` is also
-`0.1.0`.
+The first release is `v0.1.0`. semantic-release normally starts an untagged
+repository at `1.0.0`, so the release workflow creates and pushes a baseline
+`v0.0.0` tag on the initial commit when no `v[0-9]*` tag exists. The first
+conventional release is then a minor bump to `0.1.0` (or `0.1.0-next.1` on the
+`next` prerelease branch); subsequent releases are derived from created tags.
+The `verifyRelease` guard in `scripts/semantic-release-initial-version.mjs`
+refuses a first release that still resolves to `1.0.0` if the baseline tag is
+missing. The CLI's build-time fallback version in `main.go` and
+`internal/api.DefaultVersion` is also `0.1.0`.
 
 The monorepo's deployed CLI compatibility defaults already match this first
 release:
@@ -112,7 +115,7 @@ go test ./internal/release -count=1 -v
 goreleaser check
 goreleaser release --snapshot --clean --skip=publish --skip=announce
 
-# Release tooling scripts and initial-version plugin tests.
+# Release tooling scripts and initial-version guard tests.
 npm ci --ignore-scripts
 npm test
 bash -n scripts/install.sh scripts/publish-release.sh scripts/release-common.sh scripts/verify-release-assets.sh

@@ -179,6 +179,7 @@ func TestWorkflowsMatchReleaseDistribution(t *testing.T) {
 		"scripts/verify-release-assets.sh",
 		"install.sh",
 		"npx semantic-release",
+		"v0.0.0",
 	} {
 		if !strings.Contains(releaseContent, want) {
 			t.Errorf("release.yml does not reference %q", want)
