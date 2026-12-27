@@ -54,9 +54,19 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 	if err != nil {
 		return wrapLoginFailure("could not start login", err)
 	}
-	if err := printAuthorization(inv.Output, authorization, 0); err != nil {
+	live := loginLive(inv)
+	countdownActive := false
+	closeCountdown := func() {
+		if countdownActive {
+			inv.Output.Human("\n")
+			countdownActive = false
+		}
+	}
+	defer closeCountdown()
+	if err := printAuthorization(inv.Output, authorization, 0, live); err != nil {
 		return err
 	}
+	countdownActive = live
 
 	interval := time.Duration(authorization.PollIntervalSeconds) * time.Second
 	reissues := 0
@@ -72,9 +82,11 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 			return wrapLoginFailure("could not issue a new login code", err)
 		}
 		reissues++
-		if err := printAuthorization(inv.Output, next, reissues); err != nil {
+		closeCountdown()
+		if err := printAuthorization(inv.Output, next, reissues, live); err != nil {
 			return err
 		}
+		countdownActive = live
 		authorization = next
 		interval = time.Duration(next.PollIntervalSeconds) * time.Second
 		rateLimitRetries = 0
@@ -82,7 +94,7 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 	}
 
 	for {
-		if err := inv.App.deps.Sleep(ctx, interval); err != nil {
+		if err := waitForLoginPoll(ctx, inv, interval, authorization.ExpiresAt, live); err != nil {
 			return err
 		}
 		if !inv.App.deps.Now().Before(authorization.ExpiresAt) {
@@ -94,6 +106,7 @@ func runLogin(ctx context.Context, inv *Invocation) error {
 
 		token, err := client.PollDeviceToken(ctx, authorization.DeviceCode)
 		if err == nil {
+			closeCountdown()
 			store, storeErr := inv.App.OpenStore(inv.Output)
 			if storeErr != nil {
 				return fmt.Errorf("login succeeded but credentials could not be stored: %w", storeErr)
@@ -186,7 +199,7 @@ func wrapLoginFailure(prefix string, err error) error {
 	return fmt.Errorf("%s: %w", prefix, err)
 }
 
-func printAuthorization(out *Output, authorization *api.DeviceAuthorizationResponse, reissueNumber int) error {
+func printAuthorization(out *Output, authorization *api.DeviceAuthorizationResponse, reissueNumber int, live bool) error {
 	if out.IsJSON() {
 		event := "device_authorization"
 		fields := map[string]any{
@@ -208,6 +221,15 @@ func printAuthorization(out *Output, authorization *api.DeviceAuthorizationRespo
 		out.Human("The login code expired. A new code has been issued.\n\n")
 	}
 	expiry := time.Duration(authorization.ExpiresInSeconds) * time.Second
+	if live {
+		out.Human(
+			"To sign in, run this command in Slack:\n\n    /jit enroll %s\n\nConfirm the request shows this phrase: %s\n\n",
+			authorization.UserCode,
+			authorization.Phrase,
+		)
+		out.Human("Waiting for approval (code expires in %s)...", expiry)
+		return nil
+	}
 	out.Human(
 		"To sign in, run this command in Slack:\n\n    /jit enroll %s\n\nConfirm the request shows this phrase: %s\n\nWaiting for approval (code expires in %s)...\n",
 		authorization.UserCode,
@@ -215,6 +237,44 @@ func printAuthorization(out *Output, authorization *api.DeviceAuthorizationRespo
 		expiry,
 	)
 	return nil
+}
+
+func loginLive(inv *Invocation) bool {
+	return !inv.Output.IsJSON() && inv.App.stdoutIsTTY()
+}
+
+func formatLoginCountdown(expiresAt, now time.Time) string {
+	remaining := expiresAt.Sub(now)
+	if remaining <= 0 {
+		return "0s"
+	}
+	seconds := int64((remaining + time.Second - 1) / time.Second)
+	return (time.Duration(seconds) * time.Second).String()
+}
+
+func waitForLoginPoll(ctx context.Context, inv *Invocation, interval time.Duration, expiresAt time.Time, live bool) error {
+	if !live {
+		return inv.App.deps.Sleep(ctx, interval)
+	}
+	deadline := inv.App.deps.Now().Add(interval)
+	for {
+		remaining := deadline.Sub(inv.App.deps.Now())
+		if remaining <= 0 {
+			return nil
+		}
+		step := time.Second
+		if remaining < step {
+			step = remaining
+		}
+		if err := inv.App.deps.Sleep(ctx, step); err != nil {
+			return err
+		}
+		now := inv.App.deps.Now()
+		inv.Output.Human("\rWaiting for approval (code expires in %s)...   ", formatLoginCountdown(expiresAt, now))
+		if !now.Before(deadline) {
+			return nil
+		}
+	}
 }
 
 func printLoginSuccess(out *Output, token *api.TokenResponse) error {
