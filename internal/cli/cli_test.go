@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1071,4 +1072,36 @@ func (k *testKeyring) Set(service, user, secret string) error {
 func (k *testKeyring) Delete(service, user string) error {
 	delete(k.items, k.key(service, user))
 	return nil
+}
+
+func TestLoginUpdatesCodeCountdownWhileWaitingInTTY(t *testing.T) {
+	handler, _ := newApprovalHandler(t, 1)
+	h := newHarness(t, handler)
+	h.deps.IsTTY = func(io.Reader) bool { return true }
+	h.sleeper.onWait = func(_ context.Context, duration time.Duration) error {
+		h.now = h.now.Add(duration)
+		return nil
+	}
+	code := h.run("login", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q stdout=%q", code, h.stderr.String(), h.stdout.String())
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{
+		"Waiting for approval (code expires in 2m0s)...",
+		"\rWaiting for approval (code expires in 1m59s)...",
+		"\rWaiting for approval (code expires in 1m58s)...",
+		"\rWaiting for approval (code expires in 1m57s)...",
+		"\rWaiting for approval (code expires in 1m56s)...",
+		"...   \nLogged in.",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want it to contain %q", stdout, want)
+		}
+	}
+	sleeps := h.sleeper.durations()
+	wantSleeps := []time.Duration{time.Second, time.Second, time.Second, time.Second}
+	if !reflect.DeepEqual(sleeps, wantSleeps) {
+		t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+	}
 }
