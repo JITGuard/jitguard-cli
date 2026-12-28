@@ -1,7 +1,10 @@
-// Package requestopts groups eligible request options without changing their order.
+// Package requestopts groups eligible request options into deterministic,
+// alphabetically sorted lists for display, resolution and completion.
 package requestopts
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/JITGuard/jitguard-cli/internal/api"
@@ -13,7 +16,8 @@ type Account struct {
 	Name string
 }
 
-// Accounts returns distinct accounts from options in first-seen order.
+// Accounts returns distinct accounts from options sorted alphanumerically by
+// display name, case-insensitively, with account ID as the tie-breaker.
 func Accounts(options []api.RequestOption) []Account {
 	seen := make(map[string]bool, len(options))
 	accounts := make([]Account, 0)
@@ -28,10 +32,17 @@ func Accounts(options []api.RequestOption) []Account {
 		}
 		accounts = append(accounts, Account{ID: option.AccountID, Name: name})
 	}
+	slices.SortFunc(accounts, func(a, b Account) int {
+		if order := compareFold(a.Name, b.Name); order != 0 {
+			return order
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	return accounts
 }
 
-// PermissionSets returns distinct pairs for accountID in first-seen order.
+// PermissionSets returns distinct pairs for accountID sorted alphanumerically
+// by display name, case-insensitively, with ARN as the tie-breaker.
 func PermissionSets(options []api.RequestOption, accountID string) []api.RequestOption {
 	seen := make(map[string]bool)
 	result := make([]api.RequestOption, 0)
@@ -42,6 +53,12 @@ func PermissionSets(options []api.RequestOption, accountID string) []api.Request
 		seen[option.PermissionSetARN] = true
 		result = append(result, option)
 	}
+	slices.SortFunc(result, func(a, b api.RequestOption) int {
+		if order := compareFold(permissionSetSortName(a), permissionSetSortName(b)); order != 0 {
+			return order
+		}
+		return strings.Compare(a.PermissionSetARN, b.PermissionSetARN)
+	})
 	return result
 }
 
@@ -67,7 +84,19 @@ func FromSummaries(items []api.RequestSummary) []api.RequestOption {
 	return options
 }
 
-// AccountsFromSummaries returns distinct accounts from summaries in first-seen order.
+// AccountsFromSummaries returns distinct accounts from summaries sorted
+// alphanumerically.
 func AccountsFromSummaries(items []api.RequestSummary) []Account {
 	return Accounts(FromSummaries(items))
+}
+
+func permissionSetSortName(option api.RequestOption) string {
+	if name := strings.TrimSpace(option.PermissionSetName); name != "" {
+		return name
+	}
+	return option.PermissionSetARN
+}
+
+func compareFold(a, b string) int {
+	return cmp.Compare(strings.ToLower(a), strings.ToLower(b))
 }

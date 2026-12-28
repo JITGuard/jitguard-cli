@@ -318,3 +318,31 @@ func TestWizardCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestWizardListsAccountsAndPermissionSetsAlphabetically(t *testing.T) {
+	options := []api.RequestOption{
+		{AccountID: "333333333333", AccountName: "zeta", PermissionSetARN: "arn:zeta-viewer", PermissionSetName: "Viewer"},
+		{AccountID: "222222222222", AccountName: "Beta", PermissionSetARN: "arn:beta-admin", PermissionSetName: "Admin"},
+		{AccountID: "111111111111", AccountName: "alpha", PermissionSetARN: "arn:alpha-viewer", PermissionSetName: "Viewer"},
+		{AccountID: "111111111111", AccountName: "alpha", PermissionSetARN: "arn:alpha-audit", PermissionSetName: "audit"},
+		{AccountID: "111111111111", AccountName: "alpha", PermissionSetARN: "arn:alpha-admin", PermissionSetName: "Admin"},
+	}
+	m := tui.New(options, api.CreateRequestInput{})
+
+	step1 := m.View()
+	alpha := strings.Index(step1, "alpha (111111111111)")
+	beta := strings.Index(step1, "Beta (222222222222)")
+	zeta := strings.Index(step1, "zeta (333333333333)")
+	if alpha < 0 || beta < 0 || zeta < 0 || !(alpha < beta && beta < zeta) {
+		t.Fatalf("step 1 view = %q, want accounts sorted alpha, Beta, zeta", step1)
+	}
+
+	m = press(m, tea.KeyMsg{Type: tea.KeyEnter})
+	step2 := m.View()
+	admin := strings.Index(step2, "Admin")
+	audit := strings.Index(step2, "audit")
+	viewer := strings.Index(step2, "Viewer")
+	if admin < 0 || audit < 0 || viewer < 0 || !(admin < audit && audit < viewer) {
+		t.Fatalf("step 2 view = %q, want permission sets sorted Admin, audit, Viewer", step2)
+	}
+}
