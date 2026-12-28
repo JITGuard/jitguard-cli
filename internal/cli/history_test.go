@@ -426,3 +426,57 @@ func TestHistoryRejectsUnknownFlag(t *testing.T) {
 		t.Fatalf("stderr = %q, want unknown flag error", h.stderr.String())
 	}
 }
+
+func TestHistoryForwardsSinceWithinBoundedWindowOnEveryPage(t *testing.T) {
+	base, _ := newHistoryPaginationHandler(t, map[string]historyPage{
+		"":         {items: historyTerminalPage("p1", 25), next: testutil.StringPtr("cursor-2")},
+		"cursor-2": {items: historyTerminalPage("p2", 1)},
+	})
+	var mu sync.Mutex
+	seen := []string{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Query().Get("since"))
+		mu.Unlock()
+		base.ServeHTTP(w, r)
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--all", "--since", "2026-11-30T01:00:00+01:00", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "2026-11-30T00:00:00Z" || got[1] != "2026-11-30T00:00:00Z" {
+		t.Fatalf("since values = %v, want normalized timestamp on both pages", got)
+	}
+}
+
+func TestHistoryRejectsInvalidSinceWithoutCallingServer(t *testing.T) {
+	h := newHarness(t, noServerHandler(t))
+	h.authenticate()
+	code := h.run("history", "--since", "yesterday")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "since must be an RFC3339 timestamp") {
+		t.Fatalf("stderr = %q, want since usage error", h.stderr.String())
+	}
+}
+
+func TestHistoryAllHintDocumentsBoundedWindow(t *testing.T) {
+	handler, _ := newHistoryPaginationHandler(t, map[string]historyPage{
+		"": {items: historyTerminalPage("p1", 25), next: testutil.StringPtr("cursor-2")},
+	})
+	h := newHarness(t, handler)
+	h.authenticate()
+	code := h.run("history", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stdout.String(), "past 7 days") {
+		t.Fatalf("stdout = %q, want bounded-window hint", h.stdout.String())
+	}
+}

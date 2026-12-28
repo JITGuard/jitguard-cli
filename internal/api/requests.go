@@ -94,6 +94,7 @@ type ListRequestsOptions struct {
 	Status string
 	Limit  int
 	Cursor string
+	Since  string
 }
 
 // RequestOptions fetches the caller's eligible account and permission-set pairs.
@@ -143,6 +144,9 @@ func (c *Client) ListRequests(ctx context.Context, opts ListRequestsOptions) (*R
 	}
 	if cursor := strings.TrimSpace(opts.Cursor); cursor != "" {
 		query.Set("cursor", cursor)
+	}
+	if since := strings.TrimSpace(opts.Since); since != "" {
+		query.Set("since", since)
 	}
 	path := "/requests"
 	if encoded := query.Encode(); encoded != "" {
