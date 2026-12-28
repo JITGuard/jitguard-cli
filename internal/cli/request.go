@@ -22,9 +22,12 @@ import (
 const (
 	maxRequestSubmitAttempts = 4
 	defaultSubmitRetryDelay  = time.Second
-	maxObserveAttempts       = 4
-	observeInterval          = 500 * time.Millisecond
-	observeWaitSeconds       = 1
+	// Decision observation long-polls for up to ~10s so auto-approve, on-call
+	// bypass and policy denials are reported immediately, while requests that
+	// wait on a human approval yield the watch command instead of hanging.
+	maxObserveAttempts = 10
+	observeInterval    = 500 * time.Millisecond
+	observeWaitSeconds = 1
 )
 
 // WizardRunFunc runs the interactive request wizard; tests inject a deterministic driver.
