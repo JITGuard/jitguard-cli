@@ -194,7 +194,8 @@ exit code `1`.
 
 Run `jitguard` in a terminal to open the request wizard
 (account → permission set → duration → reason). It lists only your eligible
-account/permission-set pairs from `GET /api/v1/cli/request-options`, locks
+account/permission-set pairs from `GET /api/v1/cli/request-options` in
+alphabetical order, locks
 completed steps with an Edit/back action (`esc`), asks for the reason on the
 final step, and submits with Enter. Supplying some positionals prefills the
 wizard at the remaining step; supplying all three submits without a TUI:
@@ -319,8 +320,9 @@ The scripts complete subcommands (including `completion <shell>` and
    up to `48h`) that fit within the selected pair's `maxDurationSeconds`; every
    suggestion is a valid `request` duration input.
 
-Candidate logic lives in Go behind the hidden `jitguard __complete` command so
-the logic stays in sync across all four shells. Request options are cached
+Candidate lists are sorted alphanumerically (case-insensitively) so accounts and
+permission sets are easy to scan. Candidate logic lives in Go behind the hidden
+`jitguard __complete` command so the logic stays in sync across all four shells. Request options are cached
 locally for 60 seconds per API endpoint and caller (CLI session) in user-only
 files under the user cache directory (`jitguard-cli/completion-options/`).
 Completion uses the endpoint from a typed `--endpoint` flag, then

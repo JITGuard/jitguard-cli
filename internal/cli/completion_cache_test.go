@@ -17,8 +17,8 @@ import (
 
 func completionAccountCandidates() []string {
 	return []string{
-		requestAccountID, requestAccountName,
 		completionSandboxAccountID, completionSandboxAccountName,
+		requestAccountID, requestAccountName,
 	}
 }
 

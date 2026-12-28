@@ -122,10 +122,43 @@ func TestCompletionRequestFirstPositionalCompletesAccountIDsAndNames(t *testing.
 	h, _ := newCompletionHarness(t, completionOptionsFixture())
 	got := runCompletion(t, h, "request", "")
 	want := []string{
-		requestAccountID, requestAccountName,
 		completionSandboxAccountID, completionSandboxAccountName,
+		requestAccountID, requestAccountName,
 	}
 	assertCandidates(t, got, want)
+}
+
+func TestCompletionSortsAccountsAndPermissionSetsAlphanumerically(t *testing.T) {
+	h, _ := newCompletionHarness(t, []api.RequestOption{
+		{
+			AccountID:          "999999999999",
+			AccountName:        "zeta",
+			PermissionSetARN:   "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer",
+			PermissionSetName:  "Viewer",
+			MaxDurationSeconds: 3600,
+		},
+		{
+			AccountID:          "888888888888",
+			AccountName:        "alpha",
+			PermissionSetARN:   "arn:aws:sso:::permissionSet/ssoins-test/ps-admin",
+			PermissionSetName:  "admin",
+			MaxDurationSeconds: 3600,
+		},
+		{
+			AccountID:          "888888888888",
+			AccountName:        "alpha",
+			PermissionSetARN:   "arn:aws:sso:::permissionSet/ssoins-test/ps-viewer",
+			PermissionSetName:  "Viewer",
+			MaxDurationSeconds: 3600,
+		},
+	})
+	assertCandidates(t, runCompletion(t, h, "request", ""), []string{
+		"888888888888", "alpha", "999999999999", "zeta",
+	})
+	assertCandidates(t, runCompletion(t, h, "request", "alpha", ""), []string{
+		"arn:aws:sso:::permissionSet/ssoins-test/ps-admin", "admin",
+		"arn:aws:sso:::permissionSet/ssoins-test/ps-viewer", "Viewer",
+	})
 }
 
 func TestCompletionRequestSecondPositionalCompletesPermissionSetsForAccount(t *testing.T) {
@@ -262,8 +295,8 @@ func TestCompletionReadsEndpointFromTypedFlags(t *testing.T) {
 	h.env["JITGUARD_ENDPOINT"] = "http://127.0.0.1:1"
 	got := runCompletion(t, h, "--endpoint", h.server.URL, "request", "")
 	want := []string{
-		requestAccountID, requestAccountName,
 		completionSandboxAccountID, completionSandboxAccountName,
+		requestAccountID, requestAccountName,
 	}
 	assertCandidates(t, got, want)
 	_, _, optionCalls, _, unexpected := fixture.snapshot()
@@ -278,8 +311,8 @@ func TestCompletionReadsEndpointFromTypedFlags(t *testing.T) {
 func TestCompletionAcceptsCurrentWordMarkerFromShellScripts(t *testing.T) {
 	h, _ := newCompletionHarness(t, completionOptionsFixture())
 	wantAccounts := []string{
-		requestAccountID, requestAccountName,
 		completionSandboxAccountID, completionSandboxAccountName,
+		requestAccountID, requestAccountName,
 	}
 	assertCandidates(t, runCompletion(t, h, "request", "--current="), wantAccounts)
 	assertCandidates(t, runCompletion(t, h, "--current=req"), []string{"request"})
