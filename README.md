@@ -160,15 +160,17 @@ JITGUARD_ENDPOINT=https://dev.app.jitguard.com jitguard login
 jitguard status
 jitguard show AR#01J8ZINTERACTION00000001
 jitguard watch AR#01J8ZINTERACTION00000001
-jitguard history [--all]
+jitguard history [--all] [--since RFC3339]
 ```
 
 - `status` lists your Access requests waiting on approval (id, account,
   permission set, waiting since, approval expiry and "waiting on approval")
   followed by your active Promotions (account, permission set, remaining time
-  and expiry). The pending approval expiry comes from `approvalExpiresAt` (the
-  linked pending Approval record's own expiry); when the server omits it the
-  CLI shows `unknown`.
+  and expiry). Pending requests and active Promotions remain visible even when
+  they are older than the 7-day history window, as long as the lifecycle allows
+  them. The pending approval expiry comes from `approvalExpiresAt` (the linked
+  pending Approval record's own expiry); when the server omits it the CLI shows
+  `unknown`.
 - `show <id>` prints one Access request across its lifecycle with the same
   `accessRequestId`: checking, pending approval, approved, granted, or ended,
   including the approval expiry while pending approval (or `unknown` when not
@@ -181,15 +183,19 @@ jitguard history [--all]
   code `130`.
 - `history` lists terminal outcomes newest first — denied, rejected, expired
   and failed Access requests plus ended (completed or cancelled) Promotions —
-  with reason codes. It follows server pagination (`nextCursor`) to show the
-  recent terminal outcomes; `history --all` fetches every page.
+  with reason codes. It covers the past 7 days. It follows server pagination
+  (`nextCursor`) to show the recent terminal outcomes; `history --all` fetches
+  every page within the past 7 days (not all time), and `history --since TIME`
+  narrows the window to an RFC3339 timestamp within those 7 days. Older history
+  is intentionally not fetched.
 
 All four commands support `--json` on stdout while warnings and errors stay on
 stderr: `status` returns `{"pendingRequests":[],"activePromotions":[]}`,
 `show` returns the request detail, `watch` writes one JSON request view per
-changed view, and `history` returns `{"items":[],"nextCursor":null}`. Unknown
-or foreign ids print a generic `access request <id> was not found` error and
-exit code `1`.
+changed view, and `history` returns `{"items":[],"nextCursor":null}` limited to
+the requested window (past 7 days by default). Unknown or foreign ids print a
+generic `access request <id> was not found` error and exit code `1`.
+
 ## Request access
 
 Run `jitguard` in a terminal to open the request wizard

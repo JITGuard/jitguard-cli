@@ -227,6 +227,7 @@ func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
 		Status: "pending_approval",
 		Limit:  50,
 		Cursor: "cursor-abc",
+		Since:  "2026-11-30T00:00:00Z",
 	})
 	if err != nil {
 		t.Fatalf("ListRequests() error = %v", err)
@@ -241,6 +242,7 @@ func TestListRequestsEncodesQueryAndDecodesPage(t *testing.T) {
 		"status": "pending_approval",
 		"limit":  "50",
 		"cursor": "cursor-abc",
+		"since":  "2026-11-30T00:00:00Z",
 	}
 	for key, want := range wantQuery {
 		if gotQuery[key] != want {

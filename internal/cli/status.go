@@ -15,7 +15,8 @@ func statusCommand() *Command {
 		Summary: "Show pending Access requests and active Promotions",
 		Usage:   "jitguard status [--endpoint URL] [--json]",
 		Description: "Shows your Access requests waiting on approval, followed by your\n" +
-			"active Promotions with remaining time and expiry.",
+			"active Promotions with remaining time and expiry. Pending requests and\n" +
+			"active Promotions stay visible even when older than the 7-day history window.",
 		Run: runStatus,
 	}
 }
