@@ -997,8 +997,8 @@ func TestRequestPendingExitsWithPendingCodeAndGuidance(t *testing.T) {
 				t.Fatalf("stderr = %q, want empty", h.stderr.String())
 			}
 			_, detailCalls, _, _, _ := fixture.snapshot()
-			if len(detailCalls) != 4 {
-				t.Fatalf("detail calls = %d, want 4 bounded observations", len(detailCalls))
+			if len(detailCalls) != 10 {
+				t.Fatalf("detail calls = %d, want 10 bounded observations", len(detailCalls))
 			}
 			for _, call := range detailCalls {
 				if call.Wait != "1" {
@@ -1035,6 +1035,146 @@ func TestRequestObservationCatchesImmediateDecision(t *testing.T) {
 	}
 	if !strings.Contains(h.stdout.String(), "granted") {
 		t.Fatalf("stdout = %q, want granted", h.stdout.String())
+	}
+}
+
+func pendingApprovalDetail(id string) api.RequestDetail {
+	detail := requestDetail(id, api.DisplayStatePendingApproval)
+	detail.ApprovalID = "approval-1"
+	expiry := testutil.MustTime("2026-12-01T18:00:00Z")
+	detail.ApprovalExpiresAt = &expiry
+	return detail
+}
+
+func TestRequestAutoApproveImmediateExitsZero(t *testing.T) {
+	fixture := newRequestAPI()
+	grantAllDetails(fixture)
+	h := newRequestHarness(t, fixture)
+
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	_, details, _, _, _ := fixture.snapshot()
+	if len(details) != 1 {
+		t.Fatalf("detail calls = %d, want 1 immediate observation", len(details))
+	}
+	if details[0].Wait != "1" {
+		t.Fatalf("detail call waitSeconds = %q, want 1", details[0].Wait)
+	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "granted") {
+		t.Fatalf("stdout = %q, want granted outcome", stdout)
+	}
+	if strings.Contains(stdout, "Wait for the decision") {
+		t.Fatalf("stdout = %q, must not print wait guidance after immediate grant", stdout)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", h.stderr.String())
+	}
+}
+
+func TestRequestWaitsThroughPendingUntilGrantedDecision(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
+		switch {
+		case index < 5:
+			writeJSON(w, http.StatusOK, pendingApprovalDetail(call.ID), apiHeaders())
+		case index == 5:
+			writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateApproved), apiHeaders())
+		default:
+			writeJSON(w, http.StatusOK, requestDetail(call.ID, api.DisplayStateGranted), apiHeaders())
+		}
+	}
+	h := newRequestHarness(t, fixture)
+
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	_, details, _, _, _ := fixture.snapshot()
+	if len(details) != 7 {
+		t.Fatalf("detail calls = %d, want 7 (waited through pending and approved)", len(details))
+	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "granted") || strings.Contains(stdout, "Wait for the decision") {
+		t.Fatalf("stdout = %q, want granted without wait guidance", stdout)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", h.stderr.String())
+	}
+}
+
+func TestRequestWaitsThroughPendingUntilDeniedDecision(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(index int, w http.ResponseWriter, _ *http.Request, call detailCall) {
+		if index < 5 {
+			writeJSON(w, http.StatusOK, pendingApprovalDetail(call.ID), apiHeaders())
+			return
+		}
+		denied := requestDetail(call.ID, api.DisplayStateDenied)
+		denied.Outcome = "denied"
+		denied.ReasonCode = "policy_denied"
+		writeJSON(w, http.StatusOK, denied, apiHeaders())
+	}
+	h := newRequestHarness(t, fixture)
+
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	_, details, _, _, _ := fixture.snapshot()
+	if len(details) != 6 {
+		t.Fatalf("detail calls = %d, want 6 (waited through pending until denied)", len(details))
+	}
+	stdout := h.stdout.String()
+	if !strings.Contains(stdout, "denied") || !strings.Contains(stdout, "policy_denied") {
+		t.Fatalf("stdout = %q, want denied outcome with reason code", stdout)
+	}
+	if strings.Contains(stdout, "Wait for the decision") {
+		t.Fatalf("stdout = %q, must not print wait guidance after denial", stdout)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", h.stderr.String())
+	}
+}
+
+func TestRequestHumanApprovalWaitIsBoundedAndExitsWithWaitMessage(t *testing.T) {
+	fixture := newRequestAPI()
+	fixture.detailHandler = func(_ int, w http.ResponseWriter, _ *http.Request, call detailCall) {
+		writeJSON(w, http.StatusOK, pendingApprovalDetail(call.ID), apiHeaders())
+	}
+	h := newRequestHarness(t, fixture)
+
+	code := h.run(requestAccountID, requestPSName, "2h", "--endpoint", h.server.URL)
+	if code != 3 {
+		t.Fatalf("exit code = %d, want 3; stdout=%q stderr=%q", code, h.stdout.String(), h.stderr.String())
+	}
+	_, details, _, _, _ := fixture.snapshot()
+	if len(details) != 10 {
+		t.Fatalf("detail calls = %d, want 10 bounded observations before yielding", len(details))
+	}
+	for _, call := range details {
+		if call.Wait != "1" {
+			t.Fatalf("detail call waitSeconds = %q, want 1", call.Wait)
+		}
+	}
+	stdout := h.stdout.String()
+	for _, want := range []string{
+		requestAccessID,
+		"pending",
+		"Check progress with: jitguard status",
+		"Wait for the decision with: jitguard watch " + requestAccessID,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout = %q, want %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, "granted") {
+		t.Fatalf("stdout = %q, must not report a decision while still pending", stdout)
+	}
+	if h.stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty pending output", h.stderr.String())
 	}
 }
 
@@ -1097,11 +1237,11 @@ func TestRequestObservationNotFoundAfterAcceptedFallsBackToPending(t *testing.T)
 	if len(creates) != 1 {
 		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
 	}
-	if len(details) != 4 {
-		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	if len(details) != 10 {
+		t.Fatalf("detail calls = %d, want 10 bounded observations", len(details))
 	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
-		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	if sleeps := h.sleeper.durations(); len(sleeps) != 9 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 9 x 500ms", sleeps)
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{requestAccessID, "pending", "jitguard status", "jitguard watch " + requestAccessID} {
@@ -1162,11 +1302,11 @@ func TestRequestObservationServerErrorsAfterAcceptedFallBackToPending(t *testing
 	if len(creates) != 1 {
 		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
 	}
-	if len(details) != 4 {
-		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	if len(details) != 10 {
+		t.Fatalf("detail calls = %d, want 10 bounded observations", len(details))
 	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
-		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	if sleeps := h.sleeper.durations(); len(sleeps) != 9 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 9 x 500ms", sleeps)
 	}
 	stdout := h.stdout.String()
 	for _, want := range []string{requestAccessID, "pending", "jitguard status", "jitguard watch " + requestAccessID} {
@@ -1204,11 +1344,11 @@ func TestRequestObservationNetworkErrorsAfterAcceptedFallBackToPending(t *testin
 	if len(creates) != 1 {
 		t.Fatalf("create calls = %d, want 1 (no duplicate submission)", len(creates))
 	}
-	if len(details) != 4 {
-		t.Fatalf("detail calls = %d, want 4 bounded observations", len(details))
+	if len(details) != 10 {
+		t.Fatalf("detail calls = %d, want 10 bounded observations", len(details))
 	}
-	if sleeps := h.sleeper.durations(); len(sleeps) != 3 || sleeps[0] != 500*time.Millisecond {
-		t.Fatalf("sleeps = %v, want 3 x 500ms", sleeps)
+	if sleeps := h.sleeper.durations(); len(sleeps) != 9 || sleeps[0] != 500*time.Millisecond {
+		t.Fatalf("sleeps = %v, want 9 x 500ms", sleeps)
 	}
 	if !strings.Contains(h.stdout.String(), requestAccessID) || !strings.Contains(h.stdout.String(), "pending") {
 		t.Fatalf("stdout = %q, want pending outcome with id", h.stdout.String())

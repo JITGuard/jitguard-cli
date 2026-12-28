@@ -221,13 +221,17 @@ jitguard request <account> <permission-set> <hours>   # unambiguous long form
 Submission sends one `Idempotency-Key` per logical request and reuses the same
 key and identical JSON body bytes when retrying timeouts, `503 publish_failed`,
 `409 idempotency_in_progress` (after `Retry-After`) and rate limits. Then the
-CLI briefly observes `GET /api/v1/cli/requests/{accessRequestId}` with
-`waitSeconds=1`: `granted` exits `0`, `denied`/`rejected`/`failed`/`expired`
-print the outcome and exit `1`, and a still-pending request prints its id with
-guidance for `status` and `watch`, exiting with the pending code `3`. A request
-accepted by the server whose record is not readable yet (pre-intake `404`) or
-cannot be observed after acceptance also falls back to that pending outcome, so
-the caller always receives the id and never retries a duplicate submission.
+CLI waits automatically on `GET /api/v1/cli/requests/{accessRequestId}` with
+bounded `waitSeconds=1` long-polls (up to ~10s) until a decision arrives:
+auto-approved, on-call bypass and policy-denied requests are reported as soon
+as they resolve, with `granted` exiting `0` and
+`denied`/`rejected`/`failed`/`expired` printing the outcome and exiting `1`.
+A request still pending after that window — typically one waiting on a specific
+human approval — prints its id with guidance for `status` and `watch`, exiting
+with the pending code `3` instead of hanging. A request accepted by the server
+whose record is not readable yet (pre-intake `404`) or cannot be observed after
+acceptance also falls back to that pending outcome, so the caller always
+receives the id and never retries a duplicate submission.
 `--json` writes the same fields as one clean JSON document on stdout.
 
 ## Shell completion
